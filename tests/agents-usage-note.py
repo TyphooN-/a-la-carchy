@@ -56,7 +56,11 @@ class NativeUsageNote(unittest.TestCase):
         self.assertEqual(panel.count('objectName: "localTaskRates"'), 1)
         self.assertIn('property var providerRowsByKey: ({})', panel)
         self.assertIn('readonly property var modelData: root.providerRowsByKey[providerKey]', panel)
-        self.assertIn('if (p && p.readOnly === true) return', panel)
+        if '  function accountLines(list) {' in (NATIVE/'Main.qml').read_text():
+            self.assertIn('function supportsSignIn(p) {\n    if (!p || p.readOnly === true) return false', panel)
+            self.assertIn('function renameAccount(p, account, label) {\n    if (!p || p.readOnly === true || !account)', panel)
+        else:
+            self.assertIn('if (p && p.readOnly === true) return', panel)
 
     def test_record_property_removed_is_refused(self):
         text = (NATIVE/'Panel.qml').read_text()

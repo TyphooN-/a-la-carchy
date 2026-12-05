@@ -29,7 +29,10 @@ extract = load('card_view_extract', ROOT / 'tests/grok-native-panel.py')
 class Cards(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.panel = stage.render(NATIVE, 'fixture.cards')['Panel.qml']
+        rendered = stage.render(NATIVE, 'fixture.cards')
+        cls.panel = rendered['Panel.qml']
+        line_native = '  function accountLines(list) {' in (NATIVE/'Main.qml').read_text()
+        cls.line_id = extract.function(rendered['Main.qml'], 'lineId') if line_native else None
         names = ['windowIsLong', 'windowSpanMs', 'windowTitle', 'limitWindow', 'limitWindows',
                  'scopedPart', 'displayWindows', 'hermesQuotaFresh', 'providerHeading',
                  'providerCardVisible', 'reorderProvider']
@@ -41,14 +44,15 @@ class Cards(unittest.TestCase):
         assert cls.node, 'Node is required; do not silently skip presentation proof'
 
     def evaluate(self, providers, inventory=None, clock=None, selected=0, dy=0):
-        seed = {'functions': self.functions, 'nameBody': self.name_body, 'providers': providers,
+        seed = {'functions': self.functions, 'lineId': self.line_id, 'nameBody': self.name_body, 'providers': providers,
                 'inventory': inventory or {}, 'now': clock or 1800000000000, 'selected': selected, 'dy': dy}
-        code = '''const vm=require('node:vm');
+        code = r'''const vm=require('node:vm');
 const s=JSON.parse(require('fs').readFileSync(0,'utf8'));
 const ctx={nowMs:s.now,providers:s.providers,calls:[],dragIndex:-1,usage:{setting:(_,f)=>f,hermesInventoryIndex:s.inventory}};
-ctx.root=ctx;ctx.Qt={callLater:fn=>fn()};ctx.providerIndexOfKey=()=>s.selected;ctx.pointAt=()=>{};ctx.lineStop=()=>"provider";
+ctx.root=ctx;ctx.Qt={callLater:fn=>fn()};ctx.providerIndexOfKey=()=>s.selected;ctx.pointAt=ctx.pointAtProvider=()=>{};ctx.lineStop=()=>"provider";
 ctx.usage.moveProvider=(id,to)=>ctx.calls.push({id,to});
-vm.createContext(ctx);vm.runInContext(s.functions,ctx,{timeout:1000});
+vm.createContext(ctx);vm.runInContext(s.functions+'\n'+(s.lineId||''),ctx,{timeout:1000});
+if(s.lineId)ctx.usage.lineId=ctx.lineId;
 ctx.hermesDisplayNames=vm.runInContext('(function()'+s.nameBody+')()',ctx,{timeout:1000});
 const before=JSON.stringify([s.providers,s.inventory]);
 const rows=s.providers.map(p=>({visible:ctx.providerCardVisible(p),name:ctx.providerHeading(p)}));
@@ -114,11 +118,13 @@ console.log(JSON.stringify({rows,calls:ctx.calls,unchanged:before===JSON.stringi
         self.assertTrue(all(row['visible'] for row in result['rows']))
 
     def test_keyboard_reorder_skips_hidden_indices_without_dropping_raw_order(self):
-        providers = [self.provider('a'), self.provider('b', limits=[]), self.provider('c')]
+        providers = [self.provider('a', lineId='fixture/first'), self.provider('b', limits=[]),
+                     self.provider('c', lineId='fixture/third')]
+        key = 'lineId' if self.line_id is not None else 'providerId'
         forward = self.evaluate(providers, selected=0, dy=1)
-        self.assertEqual(forward['calls'], [{'id': providers[0]['providerId'], 'to': 2}])
+        self.assertEqual(forward['calls'], [{'id': providers[0][key], 'to': 2}])
         reverse = self.evaluate(providers, selected=2, dy=-1)
-        self.assertEqual(reverse['calls'], [{'id': providers[2]['providerId'], 'to': 0}])
+        self.assertEqual(reverse['calls'], [{'id': providers[2][key], 'to': 0}])
         self.assertEqual(self.evaluate(providers, selected=0, dy=0)['calls'], [])
         self.assertIn('if (!root.providerCardVisible(providers[p])) continue', self.panel)
         if 'import "../panels/elsewhen/Model.js" as Reorder' in (NATIVE/'Panel.qml').read_text():

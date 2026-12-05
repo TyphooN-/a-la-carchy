@@ -525,9 +525,12 @@ class StatsTests(unittest.TestCase):
     TABS = ['dayRow.day && dayRow.day.recorded === false ? "—"', 'return p && p.providerId === "local" ? rows : rows.slice(0, 4)',
             'name: p && p.providerId === "local" ? id : usage.friendlyModelName(id),', '" · cached input not counted"',
             'if (day && day.recorded === false) return "Not recorded — not zero usage"']
-    LIMITS = ['if (item && item.providerId === "local") return ""', 'if (p.providerId === "local") continue',
-              'function localRouterText(p)', 'visible: !!section.provider && section.provider.providerId === "local"',
+    LIMITS = ['if (p.providerId === "local") continue', 'function localRouterText(p)',
               'text: visible ? root.localRouterText(section.provider) : ""', 'Missing counters are not zero', 'cached input not counted']
+    GROUPED_LIMITS = ['if (item && item.providerId === "local") return ""',
+                      'visible: !!section.provider && section.provider.providerId === "local"']
+    LINE_LIMITS = ['if (item && item.providerId === "local" && !item.localModel) return ""',
+                   'visible: !!section.provider && !section.local && section.provider.providerId === "local"']
     MAIN = ['!hermesId(name.slice(0, -5)) || hermesEntry(name.slice(0, -5))', '/omarchy/local-router/agents/local.json',
             'id: localRouterAgent', 'result.push(displayProvider(localRouterRecord))', 'if (syncedId === "local-transcripts") continue',
             'if (String(record.id) === "local" && !nativeLocalRecordAdmitted(record)) continue', 'if (!hermesRecordAdmitted(record)) continue',
@@ -540,7 +543,9 @@ class StatsTests(unittest.TestCase):
         main, panel = (target/'Main.qml').read_text(), (target/'Panel.qml').read_text()
         for snippet in self.MAIN:
             self.assertEqual(main.count(snippet), 1, snippet)
-        for snippet in (self.TABS if layout == 'tabs' else self.LIMITS):
+        line_native = b'  function accountLines(list) {' in before['Main.qml']
+        snippets = self.TABS if layout == 'tabs' else self.LIMITS + (self.LINE_LIMITS if line_native else self.GROUPED_LIMITS)
+        for snippet in snippets:
             self.assertIn(snippet, panel)
         manifest = json.loads((target/'manifest.json').read_text())
         self.assertEqual(manifest['id'], 'fixture.agents')
@@ -561,8 +566,10 @@ class StatsTests(unittest.TestCase):
             self.assertIn(b'function dragTargetFor(', after['AgentsReorder.js'])
         if b'import "../panels/tailscale" as Tailscale\n' in before['Panel.qml']:
             import hashlib
+            admitted_panel = ('179bfe8035ebb5863a9ce663b7bf58dd4f27db0479e32fb0ffcbc49b7f141f4b' if line_native
+                              else '4fe2114698f1fe5b960c9bdbe72c2be3e8f9e78fc88996c86d7cd095d6684c89')
             self.assertEqual(hashlib.sha256(before['Panel.qml']).hexdigest(),
-                             '4fe2114698f1fe5b960c9bdbe72c2be3e8f9e78fc88996c86d7cd095d6684c89')
+                             admitted_panel)
             additions.add('AgentsTailscaleIcon.qml')
             self.assertEqual(hashlib.sha256(after['AgentsTailscaleIcon.qml']).hexdigest(),
                              '05142bf1863a671c3b6b39f4a2455d556e2a75b4a373aa1a559c36c918aa8329')

@@ -111,7 +111,7 @@ does **not** feed token accounting/history.
 The dormant `--install-accounting-feed` renderer also accepts the optional
 `--accounting-max-source-bytes` value and forwards it to the feed's existing
 `--max-source-bytes` option. It is valid only for that installation mode. The
-feed validates its decimal byte value and hard 4 GiB main-file ceiling; omitting
+feed validates its decimal byte value and hard 8 GiB main-file ceiling; omitting
 the option preserves the default 1 GiB ceiling and original unit bytes. This
 does not increase sidecar, row, time or memory limits, discover/read a database,
 or activate any service/timer.

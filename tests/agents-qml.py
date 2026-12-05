@@ -36,6 +36,8 @@ QS = Path('/usr/bin/qs')
 # Everything the panel could spawn. Only the first two run without a click.
 EXPECTED_STUBS = ('omarchy-agent-usage-update', 'omarchy-agent-account-add', 'omarchy-agent-local')
 FORBIDDEN_STUBS = ('omarchy-agent', 'omarchy-agent-prompt', 'omarchy-agent-account-rename', 'omarchy-agent-account-use',
+                   'omarchy-agent-account-remove', 'omarchy-default-agent', 'omarchy-agent-make', 'omarchy-models',
+                   'uwsm-app', 'gtk-launch', 'omarchy-launch-floating-terminal-with-presentation',
                    'omarchy-agent-account-mode', 'omarchy-launch-browser', 'bash', 'sh', 'curl', 'systemctl', 'grok', 'claude', 'codex')
 
 
@@ -226,6 +228,7 @@ with tempfile.TemporaryDirectory(prefix='ag-') as td:
     layout = json.loads((fixture/'plugin/manifest.json').read_text())['omarchy']['alaCarchyLayout']
     if layout != 'limits':
         skip('installed Agents panel uses the %s layout; this harness drives the limits-first layout' % layout)
+    line_native = '  function accountLines(list) {' in (fixture/'plugin/Main.qml').read_text()
     (fixture/'Commons').symlink_to(SHELL/'Commons', target_is_directory=True)
     (fixture/'Ui').mkdir()
     for path in (SHELL/'Ui').iterdir():
@@ -408,7 +411,9 @@ Item {
     codex_ids = ['codex-hermes-' + a['id'] for a in hermes['accounts']]
     hermes_names = {e['id']:e['name'] for e in inventory['entries']}
     expected_ids = ['claude', *hermes_ids, 'grok', 'local']
-    (usage.parent/'order.json').write_text(json.dumps(expected_ids))
+    expected_lines = ['claude/native-1', 'claude/native-2', 'claude/native-3', *expected_ids[1:]] if line_native else expected_ids
+    native_order = [*expected_lines[:3], 'claude', *expected_lines[3:]] if line_native else expected_ids
+    (usage.parent/'order.json').write_text(json.dumps(native_order))
     # Fixture inventory: use the native aggregate OR its account leaves once,
     # plus each bridge quota identity and the one native Grok record.
     native_cloud_sources = (len(subscription['accounts']) if CLOUD_CASE == 'missing' else 1) + len(inventory['entries']) + 1
@@ -659,7 +664,9 @@ TEMPLATE  }
     env['ALACARCHY_CODEX_IDS'] = json.dumps(codex_ids)
     env['ALACARCHY_GHOST_ID'] = ghost_id
     env['ALACARCHY_PROVIDER_COUNT'] = str(len(expected_ids))
-    env['ALACARCHY_EXPECTED_IDS'] = json.dumps(expected_ids)
+    env['ALACARCHY_PANEL_LINE_COUNT'] = str(len(expected_lines))
+    env['ALACARCHY_LINE_NATIVE'] = '1' if line_native else '0'
+    env['ALACARCHY_EXPECTED_IDS'] = json.dumps(expected_lines)
     env['ALACARCHY_ACCOUNTING_VALUE'] = str(expected_accounting['sources'][0]['windows']['history']
                                            if expected_accounting else 0)
     for name in EXPECTED_STUBS + FORBIDDEN_STUBS:
@@ -676,6 +683,7 @@ ShellRoot {
   FileView { id: commandLog; path: Quickshell.env("ALACARCHY_CALLS"); printErrors: false }
   FileView { id: clockPayloads; path: Quickshell.env("ALACARCHY_CLOCK_PAYLOADS"); printErrors: false }
   property bool reported: false
+  readonly property bool lineNative: Quickshell.env("ALACARCHY_LINE_NATIVE") === "1"
   property bool panelOpenedForProof: false
   property bool preOpenHeaderAbsent: false
   property bool datedClockConfigured: false
@@ -739,6 +747,7 @@ ShellRoot {
     var snap = historySnapshot(labels[root.datedFlowStage])
     var bar = namedItem(panel, "recordedTokenBar")
     snap.bar = bar ? bar.labelText : null
+    snap.tokenHelp = panel.recordedTokenHelpText()
     snap.clock = main.calendarClock
     snap.now = main.calendarNowMs
     snap.sameUndated = main.undatedTokenTotals === root.datedUndatedIdentity
@@ -1300,13 +1309,24 @@ ShellRoot {
     for (var i = 0; i < kids.length; i++) { var found = accountEditField(kids[i]); if (found) return found }
     return null
   }
+  function accountEditorOwner(item) { return lineNative ? item.provider : item.owner }
+  function accountEditorActive(item) { return lineNative ? item.editingName : item.editing }
   function republishEditFlow() {
-    if (Quickshell.env("ALACARCHY_EDIT_PROOF") !== "1" || root.republishEditStage >= 2) return true
+    if (Quickshell.env("ALACARCHY_EDIT_PROOF") !== "1" || root.republishEditStage >= 3) return true
     if (root.republishEditStage === 0) {
-      if (!root.republishEditHead || !root.republishEditHead.editing || root.republishEditField.text !== "UNSAVED_SYNTHETIC_EDIT")
+      if (!root.republishEditHead || !accountEditorActive(root.republishEditHead) || root.republishEditField.text !== "UNSAVED_SYNTHETIC_EDIT")
         throw new Error("Native account editor lost its original draft before replacement")
       root.republishEditStage = 1
       console.log("EDIT_NATIVE_READY replace")
+      return false
+    }
+    if (root.republishEditStage === 2) {
+      var restored = accountEditHead(panel, "native-2")
+      if (!restored || accountEditHead(panel, "native-new")) return false
+      if (accountEditorActive(restored) || panel.renaming || accountEditField(restored).text === "UNSAVED_SYNTHETIC_EDIT")
+        throw new Error("Restoring the original fixture account reopened the canceled editor")
+      root.republishEditStage = 3
+      console.log("EDIT_NATIVE_DONE")
       return false
     }
     var replacement = accountEditHead(panel, "native-new")
@@ -1314,22 +1334,26 @@ ShellRoot {
       root.republishEditProof = {replacementObserved:true}
       console.log("EDIT_REPLACEMENT_STATE " + JSON.stringify({id:replacement.account.id,
         oldAbsent:accountEditHead(panel,"native-2") === null,
-        editing:replacement.editing, globalRenaming:panel.renaming}))
+        editing:accountEditorActive(replacement), globalRenaming:panel.renaming}))
     }
     if (!replacement || panel.renaming) return false
     root.republishEditProof = {replacementId:replacement.account.id,
-      ownerId:replacement.owner.providerId, replacementEditing:replacement.editing,
+      ownerId:accountEditorOwner(replacement).providerId, replacementEditing:accountEditorActive(replacement),
       oldAbsent:accountEditHead(panel,"native-2") === null,
       draftNotReused:accountEditField(replacement).text !== "UNSAVED_SYNTHETIC_EDIT",
       globalRenaming:panel.renaming}
     root.republishEditStage = 2
-    console.log("EDIT_NATIVE_DONE")
+    console.log("EDIT_NATIVE_READY restore")
     return false
   }
   function republishItems() {
     var out = [], repeater = panel.providerSections
     if (repeater) for (var i=0; i<repeater.count; i++) out.push(repeater.itemAt(i))
     return out
+  }
+  function renderedAccounts(providerId) {
+    return republishItems().filter(function(s) { return s && s.provider && s.provider.providerId === providerId && s.account })
+      .map(function(s) { return s.account })
   }
   function republishTree(item, out) {
     if (!item || item.visible === false) return out
@@ -1360,19 +1384,21 @@ ShellRoot {
     var localSection = quotaSection(panel, "local"), grokSection = quotaSection(panel, "grok")
     var limit = republishLimit(grokSection), hover = republishHoverHandler(limit)
     var body = namedItem(panel, "recordedTokenBody"), rates = namedItem(localSection, "localTaskRates", true)
-    var snapshot = {stage:label, ids:items.map(function(s) { return s && s.provider ? s.provider.providerId : null }),
+    var snapshot = {stage:label, ids:items.map(function(s) { return s && s.provider ? (s.provider.lineId || s.provider.providerId) : null }),
       indices:items.map(function(s) { return s ? s.providerIndex : -1 }),
       sameSections:items.length === root.republishSections.length && items.every(function(s,i) { return s === root.republishSections[i] }),
       edit:Quickshell.env("ALACARCHY_EDIT_PROOF") === "1" ? {
         sameHead:accountEditHead(panel,"native-2") === root.republishEditHead,
-        id:root.republishEditHead.account.id, owner:root.republishEditHead.owner.providerId,
-        editing:root.republishEditHead.editing, draft:root.republishEditField.text} : null,
+        id:root.republishEditHead.account.id, owner:accountEditorOwner(root.republishEditHead).providerId,
+        editing:accountEditorActive(root.republishEditHead), draft:root.republishEditField.text} : null,
       descendantCount:descendants.length, retainedDescendants:root.republishDescendants.filter(function(s) { return descendants.indexOf(s) >= 0 }).length,
       added:root.republishAdded, removed:root.republishRemoved,
       scroll:body.contentY, expectedScroll:root.republishScroll,
       hover:!!hover && hover.hovered, sameHover:!!hover && hover === root.republishHover,
       geometry:items.filter(function(s) { return s && s.visible }).map(function(s) { return {id:s.provider.providerId,width:s.width,height:s.height,y:s.y} }),
-      localText:shownTexts(localSection, []), claudeMeters:shownMeters(quotaSection(panel, "claude"), []),
+      localText:shownTexts(localSection, []), claudeMeters:items.reduce(function(meters, s) {
+        return s && s.provider && s.provider.providerId === "claude" ? shownMeters(s, meters) : meters
+      }, []),
       totals:JSON.parse(JSON.stringify(panel.recordedTotals)),
       rates:rates ? {text:rates.text,width:rates.width,height:rates.height,plain:rates.textFormat === Text.PlainText} : null,
       localDays:localSection ? JSON.parse(JSON.stringify(localSection.provider.recentDays)) : [],
@@ -1385,9 +1411,13 @@ ShellRoot {
     if (root.republishStage === 9) return true // sticky completion before final refresh/quit
     var body = namedItem(panel, "recordedTokenBody"), items = republishItems()
     if (!body || !items.length || items.some(function(s) { return !s || (s.visible && (!(s.width > 0) || !(s.height > 0))) })) return false
-    var ids = items.map(function(s) { return s.provider.providerId })
+    var ids = items.map(function(s) { return s.provider.lineId || s.provider.providerId })
     var expected = JSON.parse(Quickshell.env("ALACARCHY_EXPECTED_IDS"))
-    var claude = panel.providers.filter(function(p) { return p.providerId === "claude" })[0]
+    var claude = panel.providers.filter(function(p) { return p.providerId === "claude" })
+    var quotas = lineNative ? claude : (claude.length === 1 ? claude[0].accounts : [])
+    function quotasAt(value) {
+      return quotas.length === 3 && quotas.every(function(a) { return a.limits.length > 0 && a.limits[0].percent === value })
+    }
     if (root.republishStage === 0) {
       var limit = republishLimit(quotaSection(panel, "grok")), handler = republishHoverHandler(limit)
       if (!limit || !handler || !body.interactive) return false
@@ -1439,10 +1469,10 @@ ShellRoot {
     }
     if (stage >= 2 && stage <= 4 && String(local.localLive.observedAt) === root.republishParsed) return false
     if (stage === 4 && local.todayTotalTokens !== 3042) return false
-    if (stage === 5 && claude.accounts[0].limits[0].percent !== 0.5) return false
+    if (stage === 5 && !quotasAt(0.5)) return false
     if (stage === 6 && ids.join() !== expected.slice().reverse().join()) return false
     if (stage === 7 && ids.join() !== expected.slice().reverse().filter(function(id) { return id !== "grok" }).join()) return false
-    if (stage === 8 && (ids.join() !== expected.join() || local.todayTotalTokens !== 2042 || claude.accounts[0].limits[0].percent !== 0.25)) return false
+    if (stage === 8 && (ids.join() !== expected.join() || local.todayTotalTokens !== 2042 || !quotasAt(0.25))) return false
     // Permit both binding delivery and native layout polish before observing.
     if (++root.republishSettle < 3) return false
     root.republishSettle = 0
@@ -1458,8 +1488,9 @@ ShellRoot {
     onTriggered: {
       var list = panel.providers
       var count = Number(Quickshell.env("ALACARCHY_PROVIDER_COUNT"))
+      var lines = Number(Quickshell.env("ALACARCHY_PANEL_LINE_COUNT"))
       var republishing = Quickshell.env("ALACARCHY_LIVE_CASE") === "republish"
-      if (!list || (list.length !== count && !(republishing && root.republishStage > 0)) || admission.enabledProviders.length !== count) return
+      if (!list || (list.length !== lines && !(republishing && root.republishStage > 0)) || admission.enabledProviders.length !== count) return
       if (!configureDatedClock()) return
       if (!root.panelOpenedForProof) {
         root.preOpenHeaderAbsent = namedItem(panel, "recordedTokenHeader") === null
@@ -1585,7 +1616,15 @@ ShellRoot {
       panel.signInAgain(guarded, syntheticAccount)
       panel.useAccount(guarded, syntheticAccount)
       panel.renameAccount(guarded, syntheticAccount, "SYNTHETIC")
-      panel.setSwitchMode(guarded, "auto")
+      if (lineNative) {
+        if (typeof panel.setSwitchMode !== "undefined") throw new Error("Obsolete account mode control")
+        var observer = Object.assign({}, guarded, {providerId:"claude", account:syntheticAccount})
+        panel.makeDefault(observer, syntheticAccount)
+        panel.runLine(observer)
+        panel.launchDesktop(observer)
+        panel.deleteTarget = observer
+        panel.confirmDelete()
+      } else panel.setSwitchMode(guarded, "auto")
       admission.syncEnabled = true
       admission.syncDir = admission.home + "/synthetic-sync"
       admission.aggregateData = {providers:{codex:{providerName:"SYNC NATIVE CODEX", todayPrompts:99},
@@ -1646,10 +1685,10 @@ ShellRoot {
                               paintedWidth:tokenBar.glyphPaintedWidth, texts:shownTexts(tokenBar, []),
                               visible:tokenBar.visible, width:tokenBar.width, height:tokenBar.height} : null,
         signInHermes: panel.needsSignIn({providerId:h2.providerId, readOnly:true, usageStatusText:"Waiting for auth"}),
-        accountsHermes: panel.providerAccounts(guarded),
+        accountsHermes: lineNative ? renderedAccounts(h2.providerId) : panel.providerAccounts(guarded),
         switchHermes: h2.accountSwitch,
         normalSignIn: panel.needsSignIn({providerId:"claude", usageStatusText:"Waiting for auth"}),
-        normalAccounts: panel.providerAccounts({providerId:"claude", accounts:[syntheticAccount, {id:"second"}]}),
+        normalAccounts: lineNative ? renderedAccounts("claude") : panel.providerAccounts({providerId:"claude", accounts:[syntheticAccount, {id:"second"}]}),
         iconDark: panel.iconCandidatesForProvider(h2, Qt.rgba(0,0,0,1)),
         iconLight: panel.iconCandidatesForProvider(h2, Qt.rgba(1,1,1,1)),
         keyRows: panel.keyRows,
@@ -1659,11 +1698,13 @@ ShellRoot {
         syncOnlyHermes: admission.enabledProviders.filter(function(p) { return hermesIds.indexOf(p.providerId) >= 0 }),
         texts: texts,
         ids: list.map(function(p) { return p.providerId }),
+        lineIds: list.map(function(p) { return p.lineId || p.providerId }),
         local: local,
         grok: list.filter(function(p) { return p.providerId === "grok" })[0],
         grokWindows: panel.limitWindows(list.filter(function(p) { return p.providerId === "grok" })[0]),
         grokRenderedSections: shownGrokSections(panel, []),
-        grokText: panel.grokUsageText(list.filter(function(p) { return p.providerId === "grok" })[0]),
+        grokText: panel.grokUsageText(list.filter(function(p) { return p.providerId === "grok" })[0],
+                                     list.findIndex(function(p) { return p.providerId === "grok" })),
         allModelsText: panel.localRouterText({ todayTokensByModel: {"model-1": 1, "model-2": 2, "model-3": 3, "model-4": 4, "model-5": 5, "model-6": 6} }),
         localText: local ? panel.localRouterText(local) : null,
         localRateProof: root.liveProof,
@@ -1735,14 +1776,18 @@ ShellRoot {
                                     collector.publish(ledger_dir/'agents/local.json', missing)
                                     actions.append('recent-empty')
                                     continue
-                                if b'EDIT_NATIVE_READY replace' in line:
+                                if b'EDIT_NATIVE_READY ' in line:
                                     assert LIVE_CASE == 'republish' and env['ALACARCHY_EDIT_PROOF'] == '1'
-                                    replacement = json.loads(json.dumps(subscription))
-                                    replacement['accounts'][1]['id'] = 'native-new'
-                                    replacement['accounts'][1]['label'] = 'Synthetic replacement'
-                                    collector.publish(usage/'claude.json', replacement)
-                                    assert json.loads((usage/'claude.json').read_text()) == replacement
-                                    print('EDIT_IDENTITY_MUTATION same-count account replacement', flush=True)
+                                    stage = line.split(b'EDIT_NATIVE_READY ', 1)[1].decode().strip()
+                                    assert stage in ('replace', 'restore'), stage
+                                    published = json.loads(json.dumps(subscription))
+                                    if stage == 'replace':
+                                        published['accounts'][1]['id'] = 'native-new'
+                                        published['accounts'][1]['label'] = 'Synthetic replacement'
+                                    # Return the fixture to its baseline before the shared discovery assertions.
+                                    collector.publish(usage/'claude.json', published)
+                                    assert json.loads((usage/'claude.json').read_text()) == published
+                                    print('EDIT_IDENTITY_MUTATION ' + stage, flush=True)
                                     continue
                                 if b'REPUBLISH_NATIVE_READY ' in line:
                                     assert LIVE_CASE == 'republish'
@@ -1767,7 +1812,7 @@ ShellRoot {
                                         assert json.loads((usage/'claude.json').read_text()) == published
                                         publications.append({'path':str(usage/'claude.json'), 'record':published})
                                     if stage in ('value', 'disabled'):
-                                        order = list(reversed(expected_ids)) if stage == 'value' else expected_ids
+                                        order = list(reversed(expected_lines)) if stage == 'value' else native_order
                                         collector.publish(usage.parent/'order.json', order)
                                         assert json.loads((usage.parent/'order.json').read_text()) == order
                                         publications.append({'path':str(usage.parent/'order.json'), 'record':order})
@@ -1879,6 +1924,12 @@ ShellRoot {
                                 'midnight-expired', 'next-day', 'next-week', 'output', 'restored']
         assert all(p['sameUndated'] for p in stages.values()), 'clock ticks must not rescan legacy model histories'
         assert all(p['totals']['total']['history'] == 3215 for p in stages.values()), 'clock expiry must preserve the synthetic undated accounting total'
+        stale_labels = {'pre-midnight', 'midnight-expired', 'next-day', 'next-week', 'output'}
+        for label, step in stages.items():
+            if label in stale_labels:
+                assert 'Cloud history stale (last observation: 2024-02-29T15:05:00Z).' in step['tokenHelp'], label
+            else:
+                assert 'Cloud history stale' not in step['tokenHelp'], label
         for label in ('initial', 'fresh-limit', 'pre-midnight', 'restored'):
             p = stages[label]
             assert p['totals']['total']['today'] == p['view']['bars'][-1]['value'] == 2060, label
@@ -1897,7 +1948,7 @@ ShellRoot {
         assert output_view['metric'] == 'output_tokens' and output_view['bars'][-1]['value'] == 5
         assert output_view['bars'][-1]['local']['sources'] == 0 and stages['output']['totals']['total']['week'] == 2060
         assert any(t.endswith('5 tokens') for t in stages['output']['texts'])
-        print('PASS native dated clock: 10 observed stages; expiry/stopped helper/midnight/renewal; Cloud-only output units; unchanged legacy snapshot identity')
+        print('PASS native dated clock: 10 stages; expiry/stopped helper/midnight/renewal; stale cloud tooltip; Cloud-only output units; unchanged legacy snapshot identity')
     if os.environ.get('ALACARCHY_DATED_UI') == '1':
         view = result['historyControls']['view']
         assert view, 'dated calendar view must be present'
@@ -1919,7 +1970,7 @@ ShellRoot {
                 'Republish/clock replaced nested native delegates: ' + json.dumps(p)
             assert p['hover'] and p['sameHover'], 'Native hover lost across republish: ' + json.dumps(p)
             assert p['scroll'] == p['expectedScroll'] > 0, p
-            assert p['ids'] == expected_ids and p['indices'] == list(range(len(expected_ids))), p
+            assert p['ids'] == expected_lines and p['indices'] == list(range(len(expected_lines))), p
             assert all(g['width'] > 0 and g['height'] > 0 for g in p['geometry']), p
             assert p['blankFrames'] == p['badGeometryFrames'] == 0, p
             assert p['rates'] and p['rates']['plain'] and p['rates']['width'] > 0 and p['rates']['height'] > 0, p
@@ -1930,9 +1981,9 @@ ShellRoot {
         assert 'Today: local/model <b>A</b> 2.0K · model-b 1.0K' in proof[4]['localText'], proof[4]
         assert [m['value'] for m in proof[4]['claudeMeters']] == [0.25]*3
         assert [m['value'] for m in proof[5]['claudeMeters']] == [0.5]*3, proof[5]
-        for p, ids in ((proof[6], list(reversed(expected_ids))),
-                       (proof[7], [i for i in reversed(expected_ids) if i != 'grok']),
-                       (proof[8], expected_ids)):
+        for p, ids in ((proof[6], list(reversed(expected_lines))),
+                       (proof[7], [i for i in reversed(expected_lines) if i != 'grok']),
+                       (proof[8], expected_lines)):
             assert p['ids'] == ids and p['indices'] == list(range(len(ids))), p
             assert p['totals']['local']['today'] == (2042 if p['stage'] == 'restored' else 3042), p
         if os.environ.get('ALACARCHY_EDIT_PROOF') == '1':
@@ -1958,8 +2009,9 @@ ShellRoot {
 
     # Discovery: the subscription from the native directory, Local from its own
     # record. The stray usage/local.json is ignored, not adopted.
-    assert result['ids'] == expected_ids, result['ids']
-    assert result['syncedIds'] == result['ids'], result['syncedIds']
+    assert result['ids'] == (['claude'] * 3 + expected_ids[1:] if line_native else expected_ids), result['ids']
+    assert result['lineIds'] == expected_lines, result['lineIds']
+    assert result['syncedIds'] == expected_ids, result['syncedIds']
     assert not any(ident in result['localSnapshot']['providers'] for ident in ('codex', 'local', ghost_id))
     assert [p['providerId'] for p in result['syncOnlyHermes']] == hermes_ids
     assert all(p['readOnly'] is True and p['accountSwitch'] is None and p['accounts'] == [] for p in result['syncOnlyHermes'])
@@ -2007,7 +2059,11 @@ ShellRoot {
     assert h2['usageStatusText'] == bridge.REASONS['expired']
     assert result['signInHermes'] is False and result['accountsHermes'] == []
     assert result['switchHermes'] is None
-    assert result['normalSignIn'] is True and len(result['normalAccounts']) == 2
+    assert result['normalSignIn'] is True
+    if line_native:
+        assert [a['id'] for a in result['normalAccounts']] == ['native-1', 'native-2', 'native-3']
+    else:
+        assert len(result['normalAccounts']) == 2
     assert result['iconDark'][0].endswith('/assets/codex.svg')
     assert result['iconLight'][0].endswith('/assets/codex-light.svg')
     for row in result['keyRows']:
@@ -2052,7 +2108,10 @@ ShellRoot {
     assert texts.count('Grok') == 1, texts
     if result['grokText']: assert texts.count(result['grokText']) == 1, texts
     assert texts.count(result['localText']) == 1, texts
-    assert 'Local' in texts and 'Llama.cpp router' in texts and 'Claude Code' in texts and texts.count('· max') == 3, texts
+    assert 'Local' in texts and 'Llama.cpp router' in texts and 'Claude Code' in texts, texts
+    assert texts.count('· Max' if line_native else '· max') == 3, texts
+    if line_native:
+        assert all(texts.count(f'Native account {i}') == 1 for i in (1, 2, 3)), texts
     assert 'Grok' in texts and 'X Premium' in texts, texts
     assert all(display_names[i] in texts for i in fresh_codex_ids), texts
     assert all(hermes_names[i] not in texts for i in hermes_ids), texts
@@ -2205,8 +2264,13 @@ ShellRoot {
             assert proof['totals']['total']['history'] == sum((1000, 2042, value))
             assert proof['totals']['total']['today'] == 2060  # 18 dated Cloud + 2042 Local, never undated 1000.
             assert proof['totals']['cloud']['today']['value'] == 18
-            assert 'Cloud · today 18 · week 18' in proof['texts']
-            assert 'Total · today 2.1K · week 2.1K' in proof['texts']
+            recorded_cloud, recorded_total = ('1.2K', '3.2K') if stage['stage'] == 'observed' else ('1.0K', '3.0K')
+            assert proof['texts'] == [
+                'Recorded tokens',
+                f'Total · today 2.1K · week 2.1K · recorded {recorded_total}',
+                f'Cloud · today 18 · week 18 · recorded {recorded_cloud}',
+                'Local · today 2.0K · week 2.0K · recorded 2.0K',
+            ], proof['texts']
         assert stages[0]['proof']['coverage'] == stages[1]['proof']['coverage'], 'undated publication cannot change dated coverage'
         assert stages[1]['proof']['coverage'] == stages[2]['proof']['coverage']
         assert stages[0]['proof']['coverage'] == stages[3]['proof']['coverage']

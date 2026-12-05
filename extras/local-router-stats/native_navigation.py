@@ -12,6 +12,7 @@ LAZY_CONTENT_HEADER = '    content: PanelKeyCatcher {\n      id: keyCatcher\n   
 
 CURRENT_PREFIX_SHA256 = '94c0ce7060681785ec92cc318bbd7d54764e0e2a0f42955f89b3e5711030605a'
 CURRENT_PANEL_SHA256 = '4fe2114698f1fe5b960c9bdbe72c2be3e8f9e78fc88996c86d7cd095d6684c89'
+LINE_PANEL_SHA256 = '179bfe8035ebb5863a9ce663b7bf58dd4f27db0479e32fb0ffcbc49b7f141f4b'
 TAILSCALE_IMPORT = 'import "../panels/tailscale" as Tailscale\n'
 TAILSCALE_ICON_SHA256 = '05142bf1863a671c3b6b39f4a2455d556e2a75b4a373aa1a559c36c918aa8329'
 CURRENT_LAZY_CONTENT_HEADER = '    content: PanelKeyCatcher {\n      id: keyCatcher\n      property alias panelFlick: panelFlick\n      property alias hero: hero\n      property alias column: column\n      property alias providerSections: providerSections\n      ConfirmDialog {\n        id: deleteConfirm\n        anchors.fill: parent\n        z: 20\n        opened: root.deleteTarget !== null\n        onOpenedChanged: {\n          // Delete then Return removes, as in every other confirmation;\n          // starting on Cancel made that Return quietly do nothing.\n          selectedIndex = 1\n          if (opened) forceActiveFocus()\n          else root.focusKeys()\n        }\n        Keys.onPressed: function(event) {\n          handleKey(event)\n          event.accepted = true\n        }\n        message: !root.deleteTarget ? ""\n          : root.deleteTarget.localModel && root.deleteTarget.localModel.host ? Commons.I18n.t("agents.networkHideConfirm").arg(root.deleteTarget.localModel.name || root.deleteTarget.localModel.recipe).arg(root.deleteTarget.localModel.host)\n          : root.deleteTarget.localModel ? Commons.I18n.t("agents.localRemoveConfirm").arg(root.deleteTarget.localModel.name || root.deleteTarget.localModel.recipe)\n          : root.deleteTarget.localOffer && root.deleteTarget.localOffer.link ? Commons.I18n.t("agents.linkHideConfirm").arg(root.deleteTarget.providerName)\n          : root.deleteTarget.localOffer ? Commons.I18n.t("agents.localHideOfferConfirm").arg(root.deleteTarget.providerName)\n          : Commons.I18n.t("agents.hideProviderConfirm").arg(root.deleteTarget.providerName)\n        foreground: root.foreground\n        background: root.surface\n        fontFamily: root.fontFamily\n        onCanceled: root.deleteTarget = null\n        onConfirmed: root.confirmDelete()\n      }\n      implicitHeight: column.implicitHeight'
@@ -34,7 +35,9 @@ def is_modern(text, unsupported):
 
 
 def transform(text, replace_once):
-    if hashlib.sha256(text.encode()).hexdigest() == CURRENT_PANEL_SHA256:
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    line_native = digest == LINE_PANEL_SHA256
+    if digest in (CURRENT_PANEL_SHA256, LINE_PANEL_SHA256):
         # Only the native drawing primitive is copied, never its service/panel.
         text = replace_once(text, TAILSCALE_IMPORT, '')
         text = replace_once(text, 'Tailscale.TailscaleIcon {', 'AgentsTailscaleIcon {')
@@ -49,10 +52,20 @@ def transform(text, replace_once):
                         '    var to = from + dy\n'
                         '    while (to >= 0 && to < providers.length && !root.providerCardVisible(providers[to])) to += dy\n'
                         '    if (to < 0 || to >= providers.length || to === from) return')
-    text = replace_once(text, '  property bool renaming: false\n', '  property bool renaming: false\n' + DOMAIN)
+    domain, begin_body = DOMAIN, BEGIN
+    if line_native:
+        # Accounts and models can share providerId. Native lineId is the
+        # identity consumed by moveProvider(), independent of visible slots.
+        domain = domain.replace('providers[i].providerId', 'usage.lineId(providers[i])').replace(
+            'providers[dragIndex].providerId', 'usage.lineId(providers[dragIndex])')
+        begin_body = begin_body.replace('    if (!provider || typeof provider.providerId',
+            '    var id = provider ? usage.lineId(provider) : ""\n      if (!provider || id === "" || typeof id').replace(
+            'seen, provider.providerId', 'seen, id').replace('seen[provider.providerId]', 'seen[id]').replace(
+            'ids.push(provider.providerId)', 'ids.push(id)').replace('providers[index].providerId', 'usage.lineId(providers[index])')
+    text = replace_once(text, '  property bool renaming: false\n', '  property bool renaming: false\n' + domain)
     begin = text.index('  function beginProviderDrag(index, y) {')
     end = text.index('  function dragProviderOver(y) {', begin)
-    text = text[:begin] + BEGIN + '\n' + text[end:]
+    text = text[:begin] + begin_body + '\n' + text[end:]
     text = replace_once(text, '    if (dragIndex < 0 || settling) return\n    dragOffset = y - dragPressY\n'
                         '    dragTarget = Reorder.dragTargetFor(dragIndex, dragOffset, rowPitches[dragIndex],\n'
                         '                                      dragTarget, providers.length, rowPitches)',

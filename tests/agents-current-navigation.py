@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Current native navigation: isolated generation and real JS, no desktop/model calls."""
+"""Grouped native navigation; pass its capture via ALACARCHY_AGENTS_SOURCE.
+
+Subscription-line navigation is exercised by agents-line-native.py.
+"""
 import datetime
 import importlib.util
 import json
@@ -11,7 +14,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-NATIVE = Path('/usr/share/omarchy/shell/plugins/agents')
+NATIVE = Path(os.environ.get('ALACARCHY_AGENTS_SOURCE', '/usr/share/omarchy/shell/plugins/agents'))
 def load(name, path):
     spec=importlib.util.spec_from_file_location(name,path)
     module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
@@ -118,8 +121,13 @@ console.log('RENAME_OWNER_OK');
                'displayWindows','hermesQuotaFresh','providerCardVisible','providerAccounts',
                'localActions','lineStop','reorderProvider','beginProviderDrag','dragProviderOver',
                'resetProviderDrag','finishProviderDrag','settleProviderDrag','dragDomainCurrent']
-        functions='\n'.join(extract.function(panel,n) for n in names)
         rows=stage.limits_component_body(panel,'  readonly property var keyRows: {')
+        if 'localFailed(' in rows:
+            names.append('localFailed')
+            if 'pairFailure(' in extract.function(panel,'localFailed'):
+                names.append('pairFailure')
+        functions='\n'.join(extract.function(panel,n) for n in names)
+        action_kinds=extract.block(panel, '  readonly property var actionKinds: (') if 'actionKinds[' in rows else None
         now=1800000000000
         reset=datetime.datetime.fromtimestamp((now+60000)/1000,datetime.timezone.utc).isoformat()
         credential=lambda name,limits:dict(providerId=name,readOnly=True,credentialProvider='openai-codex',
@@ -127,7 +135,7 @@ console.log('RENAME_OWNER_OK');
         good=credential('codex-hermes-'+'a'*64,[{'label':'1-minute window','percent':0,'resetsAt':reset}])
         hidden=credential('codex-hermes-'+'b'*64,[])
         local={'providerId':'native-model','localModel':{'unit':'active','recipe':'EXACT_RECIPE'},'limits':[]}
-        seed={'functions':functions,'rows':rows,'reorder':rendered['AgentsReorder.js'],
+        seed={'functions':functions,'rows':rows,'actionKinds':action_kinds,'reorder':rendered['AgentsReorder.js'],
               'providers':[good,hidden,local],'now':now,'mode':mode,'selected':selected,'dy':dy}
         program=r'''
 const vm=require('node:vm'),s=JSON.parse(require('fs').readFileSync(0,'utf8'));
@@ -142,6 +150,7 @@ ctx.clamp=(v,a,b)=>Math.max(a,Math.min(b,v));ctx.needsSignIn=()=>false;
 ctx.harnessFor=p=>p.localModel?'model-harness':'';ctx.providerIndexOfKey=()=>s.selected;ctx.pointAt=()=>{};
 ctx.providerSections={count:ctx.providers.length,itemAt:i=>({height:[40,30,80][i],visible:ctx.providerCardVisible(ctx.providers[i])})};
 vm.createContext(ctx);const re={};vm.createContext(re);vm.runInContext(s.reorder,re);ctx.Reorder=re;
+if(s.actionKinds!==null)ctx.actionKinds=vm.runInContext('('+s.actionKinds+')',ctx,{timeout:1000});
 vm.runInContext(s.functions+'\nfunction fixtureRows(){'+s.rows+'}',ctx,{timeout:1000});
 const before=JSON.stringify(ctx.providers),rows=ctx.fixtureRows();let target=-1;
 if(s.mode==='keyboard')ctx.reorderProvider(s.dy);
@@ -190,10 +199,11 @@ console.log(JSON.stringify({rows,calls:ctx.calls,target,dragIndex:ctx.dragIndex,
 
     def test_dependency_and_mixed_navigation_refuse_without_staging(self):
         original=(NATIVE/'Panel.qml').read_text()
-        for text in (original.replace('function localActions(model)', 'function unknownActions(model)',1),
-                     original.replace('import "../panels/elsewhen/Model.js" as Reorder',
-                                      'import "unknown.js" as Reorder',1)):
-            with self.subTest(kind='navigation'):
+        for before, after in (('  function localActions(', '  function unknownActions('),
+                              ('import "../panels/elsewhen/Model.js" as Reorder', 'import "unknown.js" as Reorder')):
+            with self.subTest(anchor=before):
+                self.assertEqual(original.count(before), 1)
+                text = original.replace(before, after, 1)
                 with self.assertRaises(ValueError):stage.patch_panel(text)
         with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as folder:
             source,dependency=self.copied_source(folder)

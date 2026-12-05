@@ -510,6 +510,9 @@ function rollupCloudWindows(report, provider) {
     return out;
 }
 
+// Match collector.CLOUD_FEED_TTL. Liveness never changes retained counts.
+var cloudHistoryMaxAgeMs = 600000;
+
 // Clock-anchored aggregate API. The canonical parser remains authoritative;
 // this view never mutates history, manufactures request events or adds lifetime totals.
 // Work is bounded by the admitted 512-source history and 366 Local date rows.
@@ -517,11 +520,19 @@ function selectDatedHistory(report, local, clock, options, nowMs) {
     var out = {state:'unavailable', grain:'day', metric:'total_tokens', mode:'combined',
         periods:{day:null,week:null,month:null,year:null}, summaries:[],bars:[],maximum:0,
         selectionError:true,selectionEmpty:false,lifetime:null,sources:[],selectedSources:[],
-        coverage:{cloudKnown:false,sourcePopulationKnown:false},
+        coverage:{cloudKnown:false,sourcePopulationKnown:false},staleCloudObservedAt:null,
         undatedCloud:{value:null,metric:'total_tokens'},recordedCloud:{value:null,metric:'total_tokens'},
         help:'Dated windows use the shared clock. Cloud is sampled canonical deltas; Local is sampled evaluated input + output. Missing is unknown, 0 is measured. + is a lower bound. Undated snapshots are not lifetime usage.'};
     try {
         requireHistory(typeof nowMs==='number' && isFinite(nowMs));
+        var data=report && report.data ? report.data : null;
+        if (data) {
+            // The last admitted observation can go stale even without a calendar
+            // lease, a Local roll-up, or any further change to the history file.
+            var cloudObserved=instant(data.observedAt);
+            if (cloudObserved>nowMs) data=null;
+            else if (nowMs-cloudObserved>cloudHistoryMaxAgeMs) out.staleCloudObservedAt=data.observedAt;
+        }
         shape(clock,['state','timezone','observedAt','expiresAt','keys','localCalendarAligned']);
         requireHistory(clock.state==='ready' && typeof clock.localCalendarAligned==='boolean');
         var zone=clock.timezone;
@@ -546,9 +557,6 @@ function selectDatedHistory(report, local, clock, options, nowMs) {
             && (options.mode===undefined || options.mode==='combined'));
         out.metric=metric;out.grain=grain;
         out.undatedCloud.metric=metric;out.recordedCloud.metric=metric;
-        var data=report && report.data ? report.data : null;
-        // Withhold future Cloud before comparing its timezone or reading any counts.
-        if (data && instant(data.observedAt)>nowMs) data=null;
         if (data) requireHistory(data.timezone===zone);
         var cloudKnown=!!data, cloudSources=data?data.sources.length:0;
         out.coverage={cloudKnown:cloudKnown,sourcePopulationKnown:cloudKnown};

@@ -16,6 +16,8 @@ SOURCE_ID = 'omarchy.agents'
 NAME = 'Agents + Local'
 MARK = 'local-router-stats/1'
 UNSUPPORTED = 'unsupported Agents source; refusing an ambiguous patch'
+LINE_MAIN_SHA256 = '58f46772f297847bdb7167dca8edc91808d4a8ed9892dceeae73bb6329dd3bb4'
+LINE_AGENT_SHA256 = '2b223cfbc2e31f8cf4412f64e9411bdccabca5d864fb236d360f57466127c4af'
 
 # Follow the native dev panel's dark/light provider-mark convention.
 LOCAL_ICON = '''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
@@ -237,7 +239,8 @@ RECORDED_TOKEN_FUNCTIONS = '''  // Preserve absent counters: native numberValue(
     var out = {cloud: {history: undated.cloud.history},
       local: {history: undated.local.history, recordedDays: undated.local.recordedDays},
       codex: undated.codex, byProvider: undated.byProvider,
-      total: {history: undated.total.history}, undated: undated}
+      total: {history: undated.total.history}, undated: undated,
+      staleCloudObservedAt: (dated && dated.staleCloudObservedAt) || null}
     var grains = ["day", "week", "month", "year"]
     var windows = ["today", "week", "month", "year"]
     for (var i = 0; i < grains.length; i++) {
@@ -1067,6 +1070,11 @@ NATIVE_LOCAL_FUNCTIONS = '''  // A native session ledger is not the private rout
 
 
 def transform_main(text):
+    # In this native ABI, Main exposes account lines for the panel but keeps
+    # unsplit providers for accounting. Do not infer that ABI from a fallback.
+    line_native = '  function accountLines(list) {' in text
+    if line_native and hashlib.sha256(text.encode()).hexdigest() != LINE_MAIN_SHA256:
+        raise ValueError(UNSUPPORTED)
     # Keep the refresh fallback safe while Qt tears down a removed reader.
     # Both admitted native versions have this exact body; drift must refuse.
     text = replace_once(text, '  function reloadRecords() {\n    for (var i = 0; i < agents.length; i++)\n      if (agents[i]) agents[i].reload()\n  }',
@@ -1153,8 +1161,9 @@ def transform_main(text):
                         '      tokenCounters: recordedTokenCounters(synced ? stats : record, String(record.id)),')
     text = replace_once(text, '      accounts: Array.isArray(record.accounts) ? record.accounts : [],',
                         '      accounts: external ? [] : (Array.isArray(record.accounts) ? record.accounts : []),')
-    text = replace_once(text, '      accountSwitch: record.accountSwitch || ({ mode: "manual", threshold: 95 }),',
-                        '      accountSwitch: external ? null : (record.accountSwitch || ({ mode: "manual", threshold: 95 })),')
+    switch_defaults = '({ threshold: 95 })' if line_native else '({ mode: "manual", threshold: 95 })'
+    text = replace_once(text, f'      accountSwitch: record.accountSwitch || {switch_defaults},',
+                        f'      accountSwitch: external ? null : (record.accountSwitch || {switch_defaults}),')
     text = replace_once(text, '  function syncedStatsFor(providerId) {',
                         RECORDED_TOKEN_FUNCTIONS + '  function syncedStatsFor(providerId, nativeLocal) {\n    if (providerId === "local" && nativeLocal !== true) return null')
     if '    return aggregateData.providers[providerId] || null' in text:
@@ -1300,7 +1309,7 @@ PROVIDER_ROWS_FUNCTIONS = '''  // Stable semantic rows: raw records and native i
 '''
 
 
-def transform_provider_row_continuity(text):
+def transform_provider_row_continuity(text, *, line_native=False):
     original = '''          Repeater {
             id: providerSections
             model: root.addStage === "" ? root.providers : []
@@ -1326,9 +1335,17 @@ def transform_provider_row_continuity(text):
               providerIndex: index
             }
           }'''
+    rows = PROVIDER_ROWS_FUNCTIONS
+    if line_native:
+        original = original.replace('root.addStage === ""', 'root.indexShown')
+        retained = retained.replace('root.addStage === ""', 'root.indexShown')
+        rows = replace_once(rows, '"providerId", root, "providerRowsByKey"', '"lineId", root, "providerRowsByKey"')
+        rows = replace_once(rows, '      var record = input[i], raw = record ? record[kind] : null',
+                            '      var record = input[i]\n'
+                            '      var raw = record ? (kind === "lineId" ? usage.lineId(record) : record[kind]) : null')
     text = replace_once(text, original, retained)
     return replace_once(text, '  function planLabel(p) {',
-                        PROVIDER_ROWS_FUNCTIONS + '  function planLabel(p) {')
+                        rows + '  function planLabel(p) {')
 
 
 
@@ -1736,6 +1753,7 @@ TOKEN_PANEL_FUNCTIONS = '''  readonly property var recordedTotals: usage.recorde
   function recordedTokenHelpText() {
     var cloud = recordedTotals.cloud.today
     return "Cloud today: " + cloud.known + "/" + (cloud.sources === null ? "?" : cloud.sources) + " sources recorded. "
+      + (recordedTotals.staleCloudObservedAt ? "Cloud history stale (last observation: " + recordedTotals.staleCloudObservedAt + "). " : "")
       + "Local today: " + (recordedTotals.local.today === null ? "not recorded" : "recorded") + ". "
       + (cloud.overflow ? "Cloud sum unavailable. " : "")
       + "Missing counters are not zero; quota is not tokens. Recording boundaries vary by source. "
@@ -1821,7 +1839,7 @@ TOKEN_PROVIDER_TEXT = '''    Text {
 
 '''
 
-def transform_token_visibility(text, *, current_native=False):
+def transform_token_visibility(text, *, current_native=False, line_native=False):
     """Supported limits-first layout only; every anchor is unique and required."""
     text = replace_once(text, 'import qs.Ui\n', 'import qs.Ui\nimport "History.js" as History\nimport qs.Ui as Ui\n')
     text = replace_once(text, '  function planLabel(p) {', HISTORY_PANEL_FUNCTIONS + TOKEN_PANEL_FUNCTIONS + CALIBRATION_PANEL_FUNCTIONS + '  function planLabel(p) {')
@@ -1848,6 +1866,11 @@ def transform_token_visibility(text, *, current_native=False):
         supported_headers = [adjacent, navigation.LAZY_CONTENT_HEADER]
         if current_native:
             supported_headers.append(navigation.CURRENT_LAZY_CONTENT_HEADER)
+        if line_native:
+            # The whole original subscription-line Panel is pinned before
+            # transformation; additionally bind the insertion to its owner.
+            supported_headers = ['      }\n      implicitHeight: column.implicitHeight\n'
+                                 '      anchors.fill: parent\n      reorderable: root.indexShown && !root.renaming']
         headers = [anchor for anchor in supported_headers if anchor in text]
         if len(headers) != 1 or text.count(headers[0]) != 1:
             raise ValueError(UNSUPPORTED)
@@ -1874,7 +1897,11 @@ def transform_token_visibility(text, *, current_native=False):
                         '    var n = phrases.length\n    shownPhrase = n > 0 ? phrases[phraseIndex % n] : ""')
     text = replace_once(text, '          Repeater {\n            id: providerSections', HISTORY_PANEL + '          Repeater {\n            id: providerSections')
     anchor = "  }\n\n  // A provider's mark, falling back to the bar glyph when it ships none."
-    return replace_once(text, anchor, TOKEN_PROVIDER_TEXT + anchor)
+    details = TOKEN_PROVIDER_TEXT
+    if line_native:
+        details = replace_once(details, 'text: section.provider ? String(root.recordedTotals.byProvider[section.provider.providerId] || "") : ""',
+                               'text: root.lineRecordedText(section.provider, section.providerIndex)')
+    return replace_once(text, anchor, details + anchor)
 
 # Current native limits panels use an informational mark/tooltip rather than
 # the older separate trouble Text. Admit the complete function, component and
@@ -2153,6 +2180,135 @@ def transform_panel_limits(text):
                             '      if (item && item.visible && y >= item.y && y < item.y + item.height) {')
     return transform_token_visibility(text, current_native=current_navigation)
 
+
+LINE_RECORDED_TEXT = '''  // A subscription's accounts share a ledger. Show its details once, even
+  // though the native panel has a separate actionable line for each account.
+  readonly property var recordedLineOwners: {
+    var owners = Object.create(null)
+    for (var i = 0; i < providers.length; i++) {
+      var p = providers[i]
+      if (p && p.providerId !== "local" && owners[p.providerId] === undefined && root.providerCardVisible(p))
+        owners[p.providerId] = i
+    }
+    return owners
+  }
+  function lineRecordedText(provider, index) {
+    if (!provider || root.recordedLineOwners[provider.providerId] !== index) return ""
+    return String(root.recordedTotals.byProvider[provider.providerId] || "")
+  }
+
+'''
+
+
+def transform_line_panel(text, navigation):
+    """The exact line-based native panel; separate from grouped account panels."""
+    text = navigation.transform(text, replace_once)
+    text = transform_provider_row_continuity(text, line_native=True)
+    for before, after in (
+        ('    if (!line || line.localModel || signOutProviders.indexOf(line.providerId)',
+         '    if (!line || line.readOnly === true || line.localModel || signOutProviders.indexOf(line.providerId)'),
+        ('  function removable(line) {\n    if (!line) return false',
+         '  function removable(line) {\n    if (!line || line.readOnly === true) return false'),
+        ('    deleteTarget = null\n    if (!target) return',
+         '    deleteTarget = null\n    if (!removable(target)) return'),
+        ('  function renameAccount(p, account, label) {\n    if (!p || !account)',
+         '  function renameAccount(p, account, label) {\n    if (!p || p.readOnly === true || !account)'),
+        ('  function useAccount(p, account) {\n    if (!p || !account || account.active)',
+         '  function useAccount(p, account) {\n    if (!p || p.readOnly === true || !account || account.active)'),
+        ('  function supportsSignIn(p) {', '  function supportsSignIn(p) {\n    if (!p || p.readOnly === true) return false'),
+        ('  function desktopFor(provider) {', '  function desktopFor(provider) {\n    if (!provider || provider.readOnly === true) return null'),
+        ('  function launches(provider) {', '  function launches(provider) {\n    if (!provider || provider.readOnly === true) return false'),
+        ('  function defaultIdFor(provider) {\n    if (!provider) return ""',
+         '  function defaultIdFor(provider) {\n    if (!provider || provider.readOnly === true) return ""'),
+        ('    var id = p.iconId || p.providerId\n    var candidates = []',
+         '    if (p.credentialProvider && p.credentialProvider !== "openai-codex") return []\n'
+         '    var id = p.credentialProvider === "openai-codex" ? "codex" : (p.iconId || p.providerId)\n'
+         '    var candidates = []'),
+        ('    id: section\n    property var provider: null',
+         '    id: section\n    visible: root.providerCardVisible(section.provider)\n    property var provider: null'),
+        ('property var account: provider ? (provider.account || null) : null',
+         'property var account: provider && provider.readOnly !== true ? (provider.account || null) : null'),
+        ('text: section.provider ? section.provider.providerName : ""', 'text: root.providerHeading(section.provider)'),
+        ('      var p = providers[i]\n      var days = p.recentDays || []',
+         '      var p = providers[i]\n      if (p.providerId === "local") continue\n      var days = p.recentDays || []'),
+        ('  function limitWindows(p) {\n    if (!p) return []',
+         '  function limitWindows(p) {\n    if (!p) return []\n'
+         '    if (String(p.providerId || "").indexOf("codex-hermes-") === 0 && !root.hermesQuotaFresh(p)) return []'),
+    ):
+        text = replace_once(text, before, after)
+    note = '  function usageNote(item) {'
+    text = replace_once(text, note, note + '\n'
+        '    if (item && item.providerId === "local" && !item.localModel) return ""\n'
+        '    if (item && item.readOnly === true && String(item.credentialProvider || "") !== ""\n'
+        '        && item.usageStatusText === ' + json.dumps(credential_contract()['REASONS']['unsupported']) + ') return ""')
+    local = replace_once(LIMITS_LOCAL_FUNCTION, 'providers[i] && providers[i].providerId === "local"',
+                         'providers[i] && !providers[i].localModel && providers[i].providerId === "local"')
+    text = replace_once(text, '  function planLabel(p) {',
+                        local + HERMES_QUOTA_FUNCTIONS + HERMES_CARD_FUNCTIONS + LINE_RECORDED_TEXT + '  function planLabel(p) {')
+    text = replace_once(text, '        id: sectionName\n',
+                        '        id: sectionName\n'
+                        '        HoverHandler { id: hermesCaptionHover }\n'
+                        '        PanelToolTip {\n'
+                        '          visible: hermesCaptionHover.hovered && text !== ""\n'
+                        '          text: root.quotaCalibrationText(section.provider)\n'
+                        '        }\n')
+    local_text = LIMITS_LOCAL_TEXT.replace('!!section.provider && section.provider.providerId',
+                                           '!!section.provider && !section.local && section.provider.providerId')
+    anchor = "  }\n\n  // A provider's mark, falling back to the bar glyph when it ships none."
+    text = replace_once(text, anchor, local_text + HERMES_QUOTA_TEXT + anchor)
+    text = transform_line_children(text)
+    return transform_token_visibility(text, line_native=True)
+
+
+def transform_line_children(text):
+    declaration = '  component ProviderSection: Column {'
+    section = limits_component_body(text, declaration)
+    updated = replace_once(section, '    property bool editingName: false', '''    property bool editingName: false
+    readonly property var renameOwner: ({})
+    property string renameIdentity: ""
+    function accountIdentity() {
+      return provider && provider.readOnly !== true && account && account.id
+        ? JSON.stringify([provider.providerId, usage.lineId(provider), String(account.id)]) : ""
+    }
+    function checkRenameIdentity() {
+      if (editingName && accountIdentity() !== renameIdentity) finishRename(false)
+    }''')
+    updated = replace_once(updated, '    onAccountChanged: renamedTo = ""\n    onEditingNameChanged: root.renaming = editingName',
+                           '    onAccountChanged: { if (!editingName) renamedTo = ""; checkRenameIdentity() }\n'
+                           '    onProviderChanged: checkRenameIdentity()\n'
+                           '    onEditingNameChanged: root.setNativeRename(renameOwner, editingName)\n'
+                           '    Component.onDestruction: root.setNativeRename(renameOwner, false)')
+    updated = replace_once(updated, '    function startRename() {\n      root.focusKeys()',
+                           '    function startRename() {\n      renameIdentity = accountIdentity()\n'
+                           '      if (renameIdentity === "") return\n      root.focusKeys()')
+    updated = replace_once(updated, '      var value = nameField.text.trim()\n      editingName = false',
+                           '      var value = nameField.text.trim()\n      var owner = renameIdentity\n'
+                           '      renameIdentity = ""\n      editingName = false')
+    updated = replace_once(updated, '      if (save && value !== "" && value !== accountLabel) {',
+                           '      if (save && owner !== "" && owner === accountIdentity() && value !== "" && value !== accountLabel) {')
+    windows = '    readonly property var windows: root.displayWindows(provider)'
+    updated = replace_once(updated, windows, windows + '''
+    property var limitRowsByKey: ({})
+    onWindowsChanged: root.syncPanelRows(stableLineLimits, windows, "window", section, "limitRowsByKey")
+    ListModel {
+      id: stableLineLimits
+      Component.onCompleted: root.syncPanelRows(stableLineLimits, section.windows, "window", section, "limitRowsByKey")
+    }''')
+    updated = replace_once(updated, '''        model: section.windows
+
+        CompactLimit {
+          required property var modelData
+          required property int index
+          width: section.width
+          window: modelData''', '''        model: stableLineLimits
+
+        CompactLimit {
+          required property string providerKey
+          required property int index
+          width: section.width
+          window: section.limitRowsByKey[providerKey] || null''')
+    return replace_once(text, section, updated)
+
 GROK_QUOTA_FUNCTIONS = '''  // A reset forecast is not an authenticated quota measurement.
   function grokQuotaFresh(p) {
     if (!p || p.providerId !== "grok") return true
@@ -2237,22 +2393,33 @@ GROK_QUOTA_TEXT = '''    Text {
 
 '''
 
-def transform_grok_panel(text):
+def transform_grok_panel(text, *, line_native=False):
     """Native Grok only: retain real quotas, never roll expired data to zero."""
-    text = replace_once(text, '  function planLabel(p) {',
-                        GROK_QUOTA_FUNCTIONS + '  function planLabel(p) {')
+    functions, details = GROK_QUOTA_FUNCTIONS, GROK_QUOTA_TEXT
+    if line_native:
+        functions = replace_once(functions, 'function grokUsageText(p) {', 'function grokUsageText(p, index) {')
+        functions = replace_once(functions, '    if (quota !== "") lines.push(quota)\n',
+                                 '    if (quota !== "") lines.push(quota)\n'
+                                 '    if (root.recordedLineOwners[p.providerId] !== index) return quota\n')
+        details = replace_once(details, 'root.grokUsageText(section.provider)',
+                               'root.grokUsageText(section.provider, section.providerIndex)')
+    text = replace_once(text, '  function planLabel(p) {', functions + '  function planLabel(p) {')
     text = replace_once(text, '  function limitWindows(p) {\n    if (!p) return []',
                         '  function limitWindows(p) {\n    if (!p) return []\n'
                         '    if (p.providerId === "grok" && !root.grokQuotaFresh(p)) return []')
-    text = replace_once(text, 'model: root.displayWindows({ limits: accountBlock.modelData.limits || [] })',
-                        'model: root.grokAccountWindows(section.provider, accountBlock.modelData)')
+    if not line_native:
+        text = replace_once(text, 'model: root.displayWindows({ limits: accountBlock.modelData.limits || [] })',
+                            'model: root.grokAccountWindows(section.provider, accountBlock.modelData)')
     anchor = "  }\n\n  // A provider's mark, falling back to the bar glyph when it ships none."
-    return replace_once(text, anchor, GROK_QUOTA_TEXT + anchor)
+    return replace_once(text, anchor, details + anchor)
 
 PANEL_LAYOUTS = (('limits', transform_panel_limits), ('tabs', transform_panel_tabs))
 
 def patch_panel(text):
     """Return one complete supported transform; never claim a partial patch."""
+    navigation = navigation_module()
+    if hashlib.sha256(text.encode()).hexdigest() == navigation.LINE_PANEL_SHA256:
+        return 'limits', transform_line_panel(text, navigation)
     if '  function modelRows(p) {' in text and '  function providerAccounts(p) {' in text:
         raise ValueError(UNSUPPORTED)
     matches = []
@@ -2357,7 +2524,7 @@ def fingerprint(source):
             raise ValueError(UNSUPPORTED)
         source_files(source, reserved_entries=1, reserved_bytes=len(dependency))
         digest.update(b'dependency:panels/elsewhen/Model.js\0' + hashlib.sha256(dependency).digest())
-        if hashlib.sha256(panel.encode()).hexdigest() == navigation.CURRENT_PANEL_SHA256:
+        if hashlib.sha256(panel.encode()).hexdigest() in (navigation.CURRENT_PANEL_SHA256, navigation.LINE_PANEL_SHA256):
             icon = source_bytes(source.parent/'panels/tailscale/TailscaleIcon.qml')
             if hashlib.sha256(icon).hexdigest() != navigation.TAILSCALE_ICON_SHA256:
                 raise ValueError(UNSUPPORTED)
@@ -2414,9 +2581,16 @@ def render(source, plugin_id):
             raise ValueError(UNSUPPORTED)
     history_js = source_bytes(Path(__file__).with_name('history_consumer.js')).decode()
     calendar_clock = source_bytes(Path(__file__).with_name('calendar_clock.py')).decode('utf-8')
-    main = transform_main(source_bytes(source/'Main.qml').decode())
-    layout, panel = patch_panel(source_bytes(source/'Panel.qml').decode())
     navigation = navigation_module()
+    native_main = source_bytes(source/'Main.qml')
+    native_panel = source_bytes(source/'Panel.qml')
+    line_native = hashlib.sha256(native_panel).hexdigest() == navigation.LINE_PANEL_SHA256
+    if line_native != (hashlib.sha256(native_main).hexdigest() == LINE_MAIN_SHA256):
+        raise ValueError(UNSUPPORTED)
+    if line_native and hashlib.sha256(source_bytes(source/'Agent.qml')).hexdigest() != LINE_AGENT_SHA256:
+        raise ValueError(UNSUPPORTED)
+    main = transform_main(native_main.decode())
+    layout, panel = patch_panel(native_panel.decode())
     dependencies = {}
     dependency_input_bytes = 0
     if navigation.LOCAL_IMPORT in panel:
@@ -2438,8 +2612,8 @@ def render(source, plugin_id):
                      reserved_bytes=dependency_input_bytes)
         dependencies['AgentsTailscaleIcon.qml'] = icon.decode('utf-8')
     if layout == 'limits' and 'grok' in native_providers(manifest):
-        panel = transform_grok_panel(panel)
-    if navigation.LOCAL_IMPORT in panel:
+        panel = transform_grok_panel(panel, line_native=line_native)
+    if navigation.LOCAL_IMPORT in panel and not line_native:
         panel = transform_nested_row_continuity(panel)
     # As `omarchy plugin clone` does: built-in ids inside the QML stay, so the
     # shell keeps routing omarchy.agents IPC and settings through clonedFrom.

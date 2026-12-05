@@ -109,7 +109,7 @@ class DeliveryTests(f.Fixture):
         self.assertNotIn('--max-source-bytes',command_from_unit(unit.read_text()))
         shell,clone = self.shell.read_bytes(),f.tree(self.clone)
         original = self.feed_options
-        for value in ('2147483648','4294967296'):
+        for value in ('2147483648','4294967296','6442450944','8589934592'):
             with self.subTest(limit=value):
                 with patch.object(self,'feed_options',side_effect=lambda:[*original(),'--accounting-max-source-bytes',value]):
                     result = self.install()
@@ -130,7 +130,7 @@ class DeliveryTests(f.Fixture):
         self.assertEqual(first.returncode,0,first.stdout+first.stderr)
         original = self.feed_options
         before = f.tree(self.home)
-        for value in ('0','-1','4294967297','1.5','bad\nPRIVATE_VALUE'):
+        for value in ('0','-1','8589934593','1.5','bad\nPRIVATE_VALUE'):
             with self.subTest(limit=value):
                 with patch.object(self,'feed_options',side_effect=lambda:[*original(),'--accounting-max-source-bytes',value]):
                     result = self.install()

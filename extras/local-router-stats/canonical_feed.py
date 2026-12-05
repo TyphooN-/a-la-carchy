@@ -79,7 +79,7 @@ def authorize(adapter):
 MAX_DB_BYTES = 1024 * 1024 * 1024
 # Only an explicit --max-source-bytes raises that main-file ceiling, never past this
 # hard maximum; sidecar and acquisition bounds are not part of the opt-in.
-MAX_DB_BYTES_CEILING = 4 * 1024 * 1024 * 1024
+MAX_DB_BYTES_CEILING = 8 * 1024 * 1024 * 1024
 MAX_SIDECAR_BYTES = 128 * 1024 * 1024
 SIDECARS = ('-wal', '-shm', '-journal')
 
@@ -378,7 +378,8 @@ def main(argv=None):
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--observed-at', help='optional explicit RFC3339 instant; otherwise UTC observation clock')
     parser.add_argument('--max-source-bytes', type=byte_count, default=MAX_DB_BYTES,
-                        help='explicit opt-in main SQLite file byte ceiling (default 1 GiB, at most 4 GiB); '
+                        help=f'explicit opt-in main SQLite file byte ceiling (default 1 GiB, '
+                             f'at most {MAX_DB_BYTES_CEILING // 1024**3} GiB); '
                              'sidecar bounds are unchanged')
     args = parser.parse_args(argv)
     try:

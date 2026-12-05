@@ -171,6 +171,7 @@ def panel_models(panel):
     code = '''const vm = require('node:vm');
 const seed = JSON.parse(process.argv[1]);
 const ctx = {nowMs: Date.parse('2026-10-11T16:00:00Z'),
+             recordedLineOwners: {grok: 0},
              usage: {setting: (k, fallback) => fallback, formatTokenCount: v => String(v)}, Commons:{I18n:{t:text=>text}}};
 ctx.root = ctx;
 vm.createContext(ctx);
@@ -181,8 +182,9 @@ const record = {providerId: 'grok', limitsStale: false, limitsFetchedAt: ctx.now
  cacheReadInputTokens: 2, cacheCreationInputTokens: 1}}};
 const unknown = {...record, hasLocalStats: false, modelUsage: {}};
 const zero = {...record, modelUsage: {'fixture-zero': {inputTokens: 0, outputTokens: 0}}};
-const format = v => typeof ctx.grokUsageText === 'function' ? ctx.grokUsageText(v) : '';
-console.log(JSON.stringify({recorded: format(record), unknown: format(unknown), zero: format(zero)}));
+const format = (v, index = 0) => typeof ctx.grokUsageText === 'function' ? ctx.grokUsageText(v, index) : '';
+console.log(JSON.stringify({recorded: format(record), unknown: format(unknown), zero: format(zero),
+  otherLine: format(record, 1)}));
 '''
     seed = {'functions': root_functions(panel, names)}
     p = subprocess.run([shutil.which('node') or 'node', '-e', code, json.dumps(seed)],
@@ -193,6 +195,8 @@ console.log(JSON.stringify({recorded: format(record), unknown: format(unknown), 
         assert value in result['recorded'], 'Native per-model ledger must be rendered separately: ' + value
     assert result['unknown'] == '', 'Unknown token history must not be displayed as recorded zero or repeated caveats'
     assert 'fixture-zero' in result['zero'] and 'In 0' in result['zero']
+    if 'readonly property var recordedLineOwners:' in panel:
+        assert result['otherLine'] == '', 'A second line must not show a duplicate native model ledger'
     print('PASS native model input/output/cache buckets retained; unknown distinct from measured zero')
 
 

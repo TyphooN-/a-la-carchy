@@ -90,6 +90,11 @@ for a file change. Previously admitted dated totals remain available; staleness
 neither erases them nor fabricates fresh zero usage. A fresh admitted projection
 restores `admitted` without adding the retained totals again. The maintained
 consumer accepts this status and identifies it in its history help text.
+The Agents token tooltip also shows the last cloud observation once the
+validated canonical history is more than 600 seconds old. It uses the display
+clock, even if the file stops changing or the Local roll-up is unavailable.
+The coverage fraction still describes the selected day: fresh history after a
+long gap can correctly show no measured sources today until a comparable poll.
 
 The unified dated view is rebuilt only when publication is due, the calendar
 changes or feed liveness changes; heartbeat and input-ingest checks still run on
@@ -438,10 +443,17 @@ tokens; a missed poll or unobserved reset is not reconstructed.
   excluded rows consume only the separate scanned-row/byte bounds.
   The default is **1 GiB main DB** and 128 MiB per sidecar, checked before/after.
   An explicit `--max-source-bytes` may raise only the main-file ceiling, up to
-  **4 GiB**, for unrelated transcript storage/free pages. It does not relax
+  **8 GiB**, for unrelated transcript storage/free pages. It does not relax
   sidecar, selected-row, memory or acquisition bounds. Dormant managed units can
   pass the same opt-in with `--accounting-max-source-bytes`; omitting it preserves
-  the default unit bytes and does not silently increase any limit.
+  the default unit bytes and does not silently increase any limit. Existing
+  units keep their configured value. If collection resumes after a gap, deltas
+  that span day boundaries stay unallocated instead of being backdated.
+  For `E_DB_SIZE`, compare the selected main file's size with the effective
+  systemd `ExecStart` (including drop-ins) and the installed helper's hard
+  maximum. Replacing just the helper or rendering just the base unit does not
+  raise a ceiling still set by a drop-in. Keep the same source and destinations;
+  fixing a size refusal does not require truncating the DB or resetting history.
   This feed reads selected ledger rows through SQLite, never the whole main file
   into memory; the standalone snapshot adapter's 16 MiB input bound is unchanged.
   SQLite values/SQL/columns are limited to 64 KiB/8 KiB/128, page cache to 2 MiB,

@@ -420,8 +420,16 @@ class FeedTests(unittest.TestCase):
                 self.assertEqual(self.binding(),{'sourceBinding':expected['digest'],'sourceIdentity':expected,
                                                  'configBinding':first['configBinding']})
                 self.assertEqual(self.observed(),10*step)
-        for secret in (str(self.dbpath),str(os.statvfs(self.dbpath).f_fsid),str(info.st_ino)):
-            self.assertNotIn(secret,self.canonical.read_text())
+        raw = self.canonical.read_text()
+        self.assertNotIn(str(self.dbpath), raw)
+        # A small fixture inode can occur by chance inside a SHA-256 digest.
+        # Verify the public schema instead of searching for its decimal substring.
+        record = json.loads(raw)
+        self.assertEqual(set(record), {'contract', 'counterSemantics', 'feed', 'configBinding',
+                                      'sourceBinding', 'sourceIdentity', 'observedAt', 'rows'})
+        self.assertEqual(record['sourceIdentity'], expected)
+        for row in record['rows']:
+            self.assertEqual(set(row), set(feed.adapter_module().COLUMNS))
         print('STABLE_IDENTITY_PROOF='+json.dumps({'st_dev_offsets':[1,0,7],'observed_total_tokens':self.observed(),
             'scheme':expected['scheme']},sort_keys=True))
 
@@ -891,6 +899,176 @@ raise SystemExit(f.main(sys.argv[2:]))
             'logical_bytes':self.dbpath.stat().st_size,'attempted_sqlite_opens':connect.call_count,
             'last_good_sha256':{name:hashlib.sha256(data).hexdigest() for name,data in before.items()},
             'cli_exits':[call['exit'] for call in self.calls]},sort_keys=True))
+
+    def test_explicit_larger_db_recovers_without_backdating_gap(self):
+        db = self.database(); db.close()
+        self.assertEqual(self.cli().returncode, 0)
+        binding = self.binding()
+        with closing(sqlite3.connect(self.dbpath)) as fixture:
+            fixture.execute('UPDATE session_model_usage SET input_tokens=input_tokens+7')
+            fixture.commit()
+        self.assertEqual(self.cli(self.options('2024-03-04T10:01:00Z')).returncode, 0)
+        before = self.files()
+        day_before = json.loads(self.history.read_text())['buckets']['day']
+        self.assertEqual(len(day_before), 1)
+
+        # A real SQLite file above 4 GiB that uses only a few MiB of disk.
+        size = 4 * 1024**3 + 4096
+        sparse_main_file(self.dbpath, size)
+        self.assertLess(self.dbpath.stat().st_blocks * 512, 8 * 1024**2)
+        with closing(sqlite3.connect(self.dbpath)) as fixture:
+            fixture.execute('UPDATE session_model_usage SET input_tokens=input_tokens+23')
+            fixture.commit()
+        next_day = self.options('2024-03-05T10:00:00Z')
+        for limits in ([], ['--max-source-bytes', '4294967296']):
+            refused = self.cli([*next_day, *limits])
+            self.assertEqual(refused.returncode, 2, refused.stderr)
+            self.assertIn('[E_DB_SIZE]', refused.stderr)
+            self.assertEqual(self.files(), before)
+
+        larger = ['--max-source-bytes', '6442450944']
+        resumed = self.cli([*next_day, *larger])
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        recovered = json.loads(self.history.read_text())
+        self.assertEqual(self.binding(), binding)
+        self.assertEqual(recovered['buckets']['day'], day_before)
+        self.assertEqual(recovered['coverage']['unallocated']['day']['total_tokens'], 23)
+        self.assertEqual(self.observed(), 30)
+
+        with closing(sqlite3.connect(self.dbpath)) as fixture:
+            fixture.execute('UPDATE session_model_usage SET input_tokens=input_tokens+11')
+            fixture.commit()
+        current = self.cli([*self.options('2024-03-05T10:01:00Z'), *larger])
+        self.assertEqual(current.returncode, 0, current.stderr)
+        day_after = json.loads(self.history.read_text())['buckets']['day']
+        self.assertEqual(day_after[:-1], day_before)
+        self.assertEqual(day_after[-1]['key'], '2024-03-05')
+        self.assertEqual([cell['counts']['total_tokens'] for cell in day_after[-1]['sources']], [11])
+        self.assertEqual(self.observed(), 41)
+        self.assertEqual(self.dbpath.stat().st_size, size)
+
+    def test_cloud_header_identifies_stale_history_during_size_refusal(self):
+        import shutil
+        extra = FEED.parent
+        state_home = self.root/'state'
+        watched = state_home/'omarchy/hermes-token-accounting'
+        watched.mkdir(parents=True, mode=0o700)
+        self.history, self.usage = watched/'history.json', watched/'usage.json'
+        self.enterContext(patch.dict(os.environ, {'XDG_STATE_HOME': str(state_home), 'TZ': 'UTC'}))
+        calendar = load(extra/'calendar_clock.py')
+        stager = load(extra/'stage_plugin.py')
+        program = (extra/'history_consumer.js').read_text() + '\n'
+        program += stager.RECORDED_TOKEN_FUNCTIONS.split('  // One reactive pass', 1)[0]
+        program += 'function recordedCount' + stager.TOKEN_PANEL_FUNCTIONS.split('  function recordedCount', 1)[1]
+        program += '''
+const p = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const report = parseHistory(p.history);
+const view = selectDatedHistory(report, p.local, p.clock, {}, p.now);
+const usage = {formatTokenCount: String};
+const undated = recordedTokenTotalsFor([], null, p.usage, null);
+const recordedTotals = recordedDatedTokenTotals(undated, view);
+console.log(JSON.stringify({cloud: recordedTotals.cloud.today,
+  cloudWeek: recordedTotals.cloud.week.value, total: recordedTotals.total.today,
+  help: recordedTokenHelpText(), selectionError: view.selectionError}));
+'''
+        node = shutil.which('node')
+        assert node is not None, 'Node is required for plugin readback'
+
+        def panel(at, *, clock=True, text=None):
+            from datetime import datetime
+            tick = int(datetime.fromisoformat(at).timestamp())
+            lease = calendar.calendar_clock('UTC', tick)
+            local = {'id': 'local', 'readOnly': True, 'hasLocalStats': True,
+                     'recentDays': [{'date': at[:10], 'messageCount': 9, 'recorded': True}]}
+            child = subprocess.run([node, '-e', program], input=json.dumps({
+                'history': self.history.read_text() if text is None else text,
+                'local': local, 'usage': json.loads(self.usage.read_text()),
+                'clock': lease if clock else None, 'now': tick * 1000}),
+                capture_output=True, text=True, timeout=10)
+            self.assertEqual(child.returncode, 0, child.stderr)
+            return json.loads(child.stdout)
+
+        def expect(label, view, value, known, sources, total, *, stale_at=None):
+            with self.subTest(phase=label):
+                self.assertEqual(view['cloud'], dict(value=value, known=known, sources=sources, overflow=False))
+                self.assertEqual(view['total'], total)
+                self.assertIn(f"Cloud today: {known}/{sources if sources is not None else '?'} sources recorded.",
+                              view['help'])
+                if stale_at is not None:
+                    self.assertIn(f'Cloud history stale (last observation: {stale_at}).', view['help'])
+                else:
+                    self.assertNotIn('Cloud history stale', view['help'])
+
+        db = self.database()
+        for i in range(456):
+            insert(db, row(session_id='PRIVATE_CLOUD_'+str(i)))
+        db.commit(); db.close()
+        old_limit = ['--max-source-bytes', '4294967296']
+        new_limit = ['--max-source-bytes', '6442450944']
+        first = self.cli([*self.options(), *old_limit])
+        self.assertEqual(first.returncode, 0, first.stderr)
+
+        def increase(tokens):
+            with closing(sqlite3.connect(self.dbpath)) as fixture:
+                fixture.execute('UPDATE session_model_usage SET input_tokens=input_tokens+? WHERE session_id=?',
+                                (tokens, 'PRIVATE_SESSION'))
+                fixture.commit()
+
+        increase(7)
+        previous_at = '2024-03-04T10:01:00Z'
+        previous = self.cli([*self.options(previous_at), *old_limit])
+        self.assertEqual(previous.returncode, 0, previous.stderr)
+        binding, last_good = self.binding(), self.files()
+        previous_history = json.loads(last_good['history.json'])
+        day_before = previous_history['buckets']['day']
+        self.assertEqual(len(previous_history['sources']), 457)
+
+        size = 4 * 1024**3 + 4096
+        sparse_main_file(self.dbpath, size)
+        self.assertLess(self.dbpath.stat().st_blocks * 512, 8 * 1024**2)
+        increase(23)
+        missed_at = '2024-03-05T10:00:00Z'
+        refused = self.cli([*self.options(missed_at), *old_limit])
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn('[E_DB_SIZE]', refused.stderr)
+        self.assertEqual(self.files(), last_good)
+
+        # The same retained publication expires by the display clock alone.
+        expect('exact freshness boundary', panel('2024-03-04T10:11:00Z'), 7, 457, 457, 16)
+        expect('stale retained same-day counts', panel('2024-03-04T10:11:01Z'), 7, 457, 457, 16,
+               stale_at=previous_at)
+        outage = panel(missed_at)
+        expect('no cloud coverage today', outage, None, 0, 457, 9, stale_at=previous_at)
+        self.assertFalse(outage['selectionError'])
+        expired_clock = panel(missed_at, clock=False)
+        expect('no calendar lease', expired_clock, None, 0, None, None, stale_at=previous_at)
+        self.assertTrue(expired_clock['selectionError'])
+        expect('malformed publication', panel(missed_at, text='{broken'), None, 0, None, 9)
+        expect('future publication', panel('2024-03-04T10:00:59Z'), None, 0, None, 9)
+
+        recovered = self.cli([*self.options(missed_at), *new_limit])
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        gap = json.loads(self.history.read_text())
+        self.assertEqual(gap['buckets']['day'], day_before)
+        self.assertEqual(gap['coverage']['unallocated']['day']['total_tokens'], 23)
+        expect('fresh gap recovery without backdating', panel(missed_at), None, 0, 457, 9)
+
+        increase(11)
+        current_at = '2024-03-05T10:01:00Z'
+        current = self.cli([*self.options(current_at), *new_limit])
+        self.assertEqual(current.returncode, 0, current.stderr)
+        readback = panel(current_at)
+        expect('fresh comparable poll', readback, 11, 457, 457, 20)
+        self.assertEqual(readback['cloudWeek'], 18)
+        after = json.loads(self.history.read_text())
+        self.assertEqual(self.binding(), binding)
+        self.assertEqual([s['id'] for s in after['sources']], [s['id'] for s in previous_history['sources']])
+        self.assertEqual(after['buckets']['day'][:-1], day_before)
+        self.assertEqual(self.observed(), 41)
+        self.assertEqual(self.dbpath.stat().st_size, size)
+        print('CLOUD_DB_SIZE_RECOVERY_PROOF='+json.dumps({'initial': outage, 'current': readback,
+              'gap_day_tokens': gap['coverage']['unallocated']['day']['total_tokens'],
+              'logical_bytes': size, 'cli_exits': [call['exit'] for call in self.calls]}, sort_keys=True))
 
     def test_raw_rows_provider_totals_and_history_identities_are_distinct(self):
         db = self.database(); adapter = load().adapter_module()
