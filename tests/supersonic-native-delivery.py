@@ -173,52 +173,31 @@ class CanonicalDelivery(unittest.TestCase):
         self.assertTrue(DELIVERY.configure(missing, self.target, path, 'enable'))
         self.assertEqual((path.read_bytes(), tree(self.target)), before)
 
-    def test_configurator_copy_does_not_advertise_retired_library(self):
-        script = (ROOT/'a-la-carchy.sh').read_text()
-        function = 'enable_supersonic_music() {' + script.split('enable_supersonic_music() {', 1)[1].split('\n}\n', 1)[0] + '\n}\n'
-        command = 'apply_shell_change() { printf "%s\\n" "$2"; }\n' + function + '\nenable_supersonic_music'
-        result = subprocess.run(['/bin/bash', '-c', command], capture_output=True, text=True, timeout=5)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('playback controls', result.stdout)
-        self.assertNotIn('library search', result.stdout.lower())
-
-    def test_appearance_description_uses_current_native_capabilities(self):
-        script = (ROOT/'a-la-carchy.sh').read_text()
-        declaration = 'APPEARANCE_ITEMS=(' + script.split('APPEARANCE_ITEMS=(', 1)[1].split('\n)', 1)[0] + '\n)\n'
-        functions = []
-        for name in ('get_current_item_count', 'parse_toggle_item', 'get_current_description'):
-            header = name + '() {'
-            functions.append(header + script.split(header, 1)[1].split('\n}\n', 1)[0] + '\n}\n')
-        command = declaration + '\n'.join(functions) + '''
-CATEGORY_CURSOR=8
-for ITEM_CURSOR in "${!APPEARANCE_ITEMS[@]}"; do
-  parse_toggle_item "${APPEARANCE_ITEMS[$ITEM_CURSOR]}"
-  if [[ "$TOGGLE_ID" == supersonic ]]; then get_current_description; exit 0; fi
-done
-exit 3
-'''
-        result = subprocess.run(['/bin/bash', '-c', command], capture_output=True, text=True, timeout=5)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('playback controls', result.stdout)
-        self.assertNotIn('library search', result.stdout.lower())
-
-    def test_configurator_uses_explicit_canonical_source(self):
-        script = (ROOT/'a-la-carchy.sh').read_text()
-        function = '_supersonic_tool() {' + script.split('_supersonic_tool() {', 1)[1].split('\n}\n', 1)[0] + '\n}\n'
-        home = self.root/'home'
-        home.mkdir()
-        stock = self.root/'stock'
-        stock.mkdir()
+    def test_cli_enables_and_disables_with_explicit_source(self):
         path = self.root/'shell.json'
-        path.write_text(json.dumps({'bar':{'layout':{'center':[{'id':'omarchy.media'}]}}}))
-        env = dict(os.environ, HOME=str(home), ALC_SUPERSONIC_DIR=str(ROOT/'extras/supersonic'),
-                   OMARCHY_DIR=str(stock), SHELL_JSON=str(path),
-                   ALACARCHY_SUPERSONIC_SOURCE=str(self.source))
-        result = subprocess.run(['/bin/bash', '-c', function + '\n_supersonic_tool --enable'], env=env, capture_output=True, text=True, timeout=10)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        target = home/'.config/omarchy/plugins/alacarchy.supersonic'
-        self.assertEqual(json.loads((target/'manifest.json').read_text())['omarchy']['derivedFrom'], 'omarchy.supersonic')
-        self.assertTrue(DELIVERY.managed(target))
+        original = {'bar': {'layout': {'center': [{'id': 'omarchy.media'}]}}}
+        path.write_text(json.dumps(original))
+        argv = [sys.executable, '-I', '-B', str(ROOT/'extras/supersonic/stage_plugin.py'),
+                '--source', str(self.source), '--shell', str(path)]
+
+        def invoke(mode):
+            return subprocess.run([*argv, mode, str(self.target)], capture_output=True, text=True, timeout=10)
+
+        before = path.read_bytes()
+        self.assertEqual(invoke('--check-enabled').returncode, 1)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse(self.target.exists())
+        enabled = invoke('--enable')
+        self.assertEqual(enabled.returncode, 0, enabled.stderr)
+        self.assertTrue(DELIVERY.managed(self.target))
+        self.assertEqual(json.loads(path.read_text())['bar']['layout']['center'][0]['id'], 'alacarchy.supersonic')
+        self.assertEqual(invoke('--check-enabled').returncode, 0)
+        staged = tree(self.target)
+        disabled = invoke('--disable')
+        self.assertEqual(disabled.returncode, 0, disabled.stderr)
+        self.assertEqual(json.loads(path.read_text()), original)
+        self.assertEqual(tree(self.target), staged)
+        self.assertEqual(invoke('--check-disabled').returncode, 0)
 
     def test_legacy_plugin_is_not_silently_reused_for_native_request(self):
         legacy = self.root/'media'

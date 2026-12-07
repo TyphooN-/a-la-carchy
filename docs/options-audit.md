@@ -1,5 +1,7 @@
 # Existing-options audit — checkpoint, not a completion claim
 
+This is the historical Bash option inventory. The Bash entry point and its menu-only fixtures are no longer shipped; path references below document the older evidence, not commands to run on this tree. For current support and recovery see [Rust migration coverage](rust-migration.md) and the [current feature audit](quattro-current-audit.md).
+
 ## Scope and safety
 
 This audit covers the current local Lua/Quickshell port. Tests use isolated HOME fixtures and mocked system commands. Privacy indexing fixtures also supply private package-unit files with explicitly synthetic root-owner metadata; production package-definition guards remain unchanged, and fixture tests retain wrong-owner, unsafe-mode, invalid-definition, symlink and missing-file refusals. No host LocalSearch package is required for these mock tests. No live package removal, power/firmware action, authentication change, monitor change or shell reload was performed. Hardware/runtime behavior is not certified by these tests.
@@ -51,7 +53,7 @@ Conflict checks are not universal atomic CAS against noncooperating same-UID wri
 
 For this checkpoint `/home/git/linux-tkg` was absent; separately detected `/home/typhoon/git/linux-tkg` on `master` at `20f156c516d2ea5e4ceba75773bb0a4131fa0adb` had user-owned dirty configuration and remained read-only. Config/PKGBUILD and external configs are never evaluated. Source-hint precedence is customization < external config < environment, not effective running CONFIG proof. BORE/LTO/CPU tuning is performance, not hardening; future builds need separate permission, source review and verified fallback/boot evidence.
 
-Manual narrow enable/restore commands and exact history/service targets are documented in [README: Privacy & OPSEC](../README.md#privacy--opsec). They are **instructions only**, not an applied change. Independent security review, real-desktop acceptance and any later live action remain separate gates. The existing-options audit below remains incomplete; the new fixtures do not certify unrelated legacy handlers.
+See [legacy recovery](../LEGACY.md) before changing any previously owned settings. Independent security review, real-desktop acceptance and any later live action remain separate gates. The historical fixtures do not certify unrelated legacy handlers.
 
 ## Remaining audit targets
 

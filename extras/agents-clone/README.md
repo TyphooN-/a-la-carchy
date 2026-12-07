@@ -12,15 +12,14 @@ and generated-output counters and recording gaps stay on this machine.
 
 ## Native agent controls in A La Carchy
 
-Open **Agents → Native agent collectors** in the full-checkout configurator.
-The dialog discovers provider IDs from the installed native Agents manifest,
-shows their effective enabled state, and asks separately before each change
-(even when global Apply all is selected). Disabling a provider writes
+The standalone manager discovers provider IDs from the installed native Agents
+manifest and shows their effective enabled state. The Rust privacy checklist
+does not expose this control. Disabling a provider writes
 `providers.<id>.enabled = false` on the actual native or verified managed widget.
 The native `updateCommand()` passes `--except <id>` to its updater, which skips
 that collector before invoking it. Thus a disabled collector cannot trigger its
 usage-tool `mise` setup through this shell refresh path. Re-enabling allows the
-ordinary future refresh again; opening/changing the menu runs no collector,
+ordinary future refresh again; inspecting or changing the setting runs no collector,
 package install, inference, login or service command itself.
 
 These controls cover **native collectors**, not independently scheduled Hermes
@@ -52,9 +51,9 @@ python3 -I -B extras/agents-clone/manage.py --source /path/to/native/agents \
   --expected-shell "$binding"
 ```
 
-The managed tool bundle includes `providers.py` and the function-only `menu.sh`.
-The full configurator still requires its complete checkout; installing maintenance
-tools does not replace an unrelated user configurator or change its launch path.
+The managed tool bundle includes `providers.py` and retains the function-only
+`menu.sh` for older bundle consumers. There is no supported Bash configurator
+in this checkout. Installing maintenance tools does not change launch paths.
 
 ## No activation by installation
 
@@ -62,8 +61,8 @@ The commands below are **future installation instructions**, not evidence of a
 live install. They copy user-owned tools/units or update a managed clone. They
 never read auth, collect quotas, start services, reload the shell, contact the
 router, enable metrics or load a model. A separately authorized activation and
-live popup check remain necessary. The legacy configurator menu uses the full
-checkout; the installed CLI below is the standalone maintenance path.
+live popup check remain necessary. The installed CLI below is the standalone
+maintenance path.
 
 Substitute the exact verified repository, native source, shell configuration
 and plugin directory. Keep source/candidate fingerprints and the independent
