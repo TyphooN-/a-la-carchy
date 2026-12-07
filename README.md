@@ -34,6 +34,12 @@ Use the **Apps** category. `a-la-carchy passwords` shows the local package inven
 
 You can choose individual optional apps to remove. The current list is LibreOffice, LocalSend, Obsidian, and Pinta. Nothing is preselected. No automatic orphan cleanup, package cascades, firewall changes, or history purges. A dependency conflict stops removal. Removing LibreOffice does not erase your documents; LocalSend removal does not prove its firewall rules were removed. Review the final package-manager prompt, which can reflect concurrent changes that an earlier preview could not see.
 
+## Prevent Signal's startup pointer snap
+
+In **Desktop**, stage **Prevent Signal startup pointer snap**, press `A` to review, and confirm. This optional Hyprland Lua rule stops `signal` and `signal-desktop` windows from taking focus through an activation request. It leaves global cursor and focus settings, other apps, and deliberately raising an existing Signal window unchanged.
+
+On the supported stock Omarchy Lua template, A La Carchy appends the rule to your personal `hypr/hyprland.lua` after the defaults. **Remove A La Carchy's Signal rule** removes only that exact addition and restores the original file bytes. Other loader edits are left alone, including the earlier personal Signal workaround. Close other config editors before applying. Hyprland may reload the file automatically; A La Carchy does not call the compositor or restart Signal. Profiles saved before this option load with both new actions unchecked.
+
 ## Review web app launchers
 
 Open **Launchers** or run `a-la-carchy webapps` for a read-only list. The first Rust release cannot stage, preview, or apply launcher moves. A launcher marked **Set aside** is an existing `.desktop.alc-hidden` file; the release leaves it where it found it.
@@ -62,6 +68,7 @@ a-la-carchy thumbnails stop|restore|purge
 a-la-carchy indexing review
 a-la-carchy shortcut
 a-la-carchy shortcut [plan] use|restore
+a-la-carchy signal [plan] enable|restore
 ```
 
 `plan` is safe to script; `apply` requires a terminal and cannot be piped or auto-confirmed. Scan exits `0` when package inventory succeeds, even if individual observations are `Unknown`; inspect each row to see what was actually checked. A scan with an unavailable inventory or a plan with unusable preconditions exits `1`. Invalid commands return `2`; declining a preview returns `3`. Package changes require the normal OS approval flow, and success requires fresh package-state readback. The package manager supplies transaction locking and may run its configured hooks. A La Carchy doesn’t rewrite package configuration, install policy, or credentials.

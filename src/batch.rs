@@ -1,6 +1,6 @@
 //! Resolve every selected action before consenting to any of them.
 use crate::profile::{Choices, Id, Store};
-use crate::{Failure, history, packages, recents, shortcut};
+use crate::{Failure, history, packages, recents, shortcut, signal};
 use packages::{Consent, Fault, PackageIo, Request};
 use std::io::Write;
 
@@ -65,6 +65,11 @@ impl<'a> Batch<'a> {
         if on(RestorePasswordShortcut) && (on(UseKeepassShortcut) || on(RemoveOnepassword)) {
             return Err(Fault("Restoring the stock shortcut can bring back the 1Password launcher. Unselect one of the conflicting Passwords actions.".into()).into());
         }
+        if on(PreventSignalPointerSnap) && on(RestoreSignalPointerSnap) {
+            return Err(
+                Fault("Choose either the Signal rule or its removal, not both.".into()).into(),
+            );
+        }
         let mut batch = Self {
             steps: Vec::new(),
             vault: false,
@@ -126,6 +131,18 @@ impl<'a> Batch<'a> {
                         "\n{}: already in the requested file state.",
                         change.title()
                     )?;
+                }
+            }
+        }
+        // The shortcut verifies the loader seen at preview. Edit that loader
+        // only after the shortcut step has used its snapshot.
+        for (id, change) in [
+            (PreventSignalPointerSnap, signal::Change::Enable),
+            (RestoreSignalPointerSnap, signal::Change::Restore),
+        ] {
+            if on(id) {
+                if let Some(plan) = signal::preview(out, change)? {
+                    batch.add(id.label(), move || Ok(plan.apply()?));
                 }
             }
         }

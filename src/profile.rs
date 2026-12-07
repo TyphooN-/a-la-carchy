@@ -45,10 +45,16 @@ pub(crate) enum Id {
     RestoreThumbnails,
     PurgeRecents,
     PurgeThumbnails,
+    PreventSignalPointerSnap,
+    RestoreSignalPointerSnap,
 }
 
 impl Id {
-    pub(crate) const CATEGORIES: [&'static [Self]; 3] = [
+    const SIGNAL: &'static [Self] = &[
+        Self::PreventSignalPointerSnap,
+        Self::RestoreSignalPointerSnap,
+    ];
+    pub(crate) const CATEGORIES: [&'static [Self]; 4] = [
         &[
             Self::InstallKeepassxc,
             Self::RemoveOnepassword,
@@ -66,6 +72,7 @@ impl Id {
             Self::RestoreThumbnails,
         ],
         &[Self::PurgeRecents, Self::PurgeThumbnails],
+        Self::SIGNAL,
     ];
 
     pub(crate) fn label(self) -> &'static str {
@@ -84,6 +91,8 @@ impl Id {
             Self::RestoreThumbnails => "Restore saved Nautilus thumbnail settings",
             Self::PurgeRecents => "Purge shared GTK recents",
             Self::PurgeThumbnails => "Purge standard thumbnail images",
+            Self::PreventSignalPointerSnap => crate::signal::Change::Enable.title(),
+            Self::RestoreSignalPointerSnap => crate::signal::Change::Restore.title(),
         }
     }
 
@@ -216,7 +225,7 @@ impl Store {
         };
         let root = localfs::open_owned_dir(&store.home, uid).map_err(|_| UNSAFE)?;
         store.directory = localfs::owned_below(&root, &store.relative, uid).map_err(|_| UNSAFE)?;
-        let choices = if let Some(dir) = &store.directory {
+        let mut choices = if let Some(dir) = &store.directory {
             store.file = store.read(dir)?;
             match &store.file {
                 Some(file) => crate::json_object::decode(&file.value).map_err(|_| BAD)?,
@@ -225,6 +234,11 @@ impl Store {
         } else {
             Choices::default()
         };
+        // Profiles from before the Signal option must still open without
+        // staging either new action or rewriting the file during a read.
+        for &id in Id::SIGNAL {
+            choices.options.entry(id).or_insert(false);
+        }
         choices.validate()?;
         Ok((store, choices))
     }

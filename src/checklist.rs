@@ -11,7 +11,8 @@ use std::io::{self, Write};
 const ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?2004h";
 const LEAVE: &[u8] = b"\x1b[?2004l\x1b[?25h\x1b[?1049l";
 const CLEAR: &str = "\x1b[2J\x1b[H";
-const GROUPS: [&str; 4] = ["Apps", "Recording", "Cleanup", "Launchers"];
+const GROUPS: [&str; Id::CATEGORIES.len() + 1] =
+    ["Apps", "Recording", "Cleanup", "Desktop", "Launchers"];
 const LAUNCHERS: usize = GROUPS.len() - 1;
 
 fn shows_choices((width, height): (usize, usize)) -> bool {

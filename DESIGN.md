@@ -60,6 +60,8 @@ Health lines say `OK`, `Absent`, `Review`, or `Unknown`; missing evidence is nev
 
 The Launchers category is a read-only inventory in this release. Show whether each recognized launcher is available, set aside, or in conflict. Do not infer window or browser state from a filename or present a missing list as a clean system. These rows have no checkbox and cannot be staged; Hide/Restore is deferred. Launcher files, icons, browser data and shortcuts are left alone.
 
+Desktop lists the optional Signal startup rule and its owned removal. Neither is preselected. The preview names the affected window classes and personal Lua file; it does not claim to have changed or inspected the running compositor.
+
 ## Motion & Interaction
 
 Tab or Left/Right changes category, Up/Down moves focus, and Space toggles actionable rows only. `S` saves all choices, `A` leaves the staging screen for the batch preview, and `Q` quits. Enter alone does not apply. An empty confirmation goes back to editing. Require a fresh typed approval for the entire batch, naming vault readiness and permanent deletion when relevant. Use normal terminal settings for the confirmation and any package-manager prompts. CLI previews remain plain text.

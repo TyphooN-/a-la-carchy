@@ -26,6 +26,7 @@ fn help_is_plain_and_explains_safe_entry_points() {
         "indexing review",
         "clipboard",
         "shortcut",
+        "signal [plan] enable|restore",
     ] {
         assert!(out.contains(phrase), "help lacks {phrase}");
     }

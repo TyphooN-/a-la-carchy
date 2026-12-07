@@ -112,6 +112,7 @@ def main(exe, upstream):
                 p.send(b' '); p.expect(b'> [X] Restore saved GNOME/GTK recents'); p.expect(FRAME)
                 p.send(b'\t'); p.expect(b'> [ ] Purge shared GTK recents'); p.expect(FRAME)
                 p.send(b' '); p.expect(b'> [X] Purge shared GTK recents'); p.expect(FRAME)
+                p.send(b'\t'); p.expect(b'[Desktop]'); p.expect(FRAME)
                 p.send(b'\t'); p.expect(b'> Available  ChatGPT'); p.expect(b'Set aside  Old Chat')
                 p.expect(b'Read-only  S Save')
                 p.send(b' '); p.expect(b'2 selected'); p.expect(PTY['READ_ONLY'])

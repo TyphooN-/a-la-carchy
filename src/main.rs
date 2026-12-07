@@ -5,6 +5,7 @@ mod desktop_entry;
 mod desktop_session;
 mod folio;
 mod history;
+mod hypr_config;
 mod indexing;
 mod json_object;
 mod localfs;
@@ -14,6 +15,7 @@ mod privacy_journal;
 mod profile;
 mod recents;
 mod shortcut;
+mod signal;
 mod webapps;
 
 use packages::{
@@ -50,6 +52,7 @@ enum Action {
     FolioCheck,
     Shortcut,
     ShortcutChange(shortcut::Change, bool),
+    SignalChange(signal::Change, bool),
     Help,
     Version,
 }
@@ -101,6 +104,20 @@ fn parse(args: &[&str]) -> Result<Action, &'static str> {
             },
             args.len() == 2,
         ),
+        ["signal", verb @ ("enable" | "restore")]
+        | ["signal", "plan", verb @ ("enable" | "restore")] => Action::SignalChange(
+            if *verb == "enable" {
+                signal::Change::Enable
+            } else {
+                signal::Change::Restore
+            },
+            args.len() == 2,
+        ),
+        ["signal", ..] => {
+            return Err(
+                "Use signal plan enable or signal plan restore to preview; omit plan to confirm.",
+            );
+        }
         ["help" | "--help" | "-h"] => Action::Help,
         ["--version" | "-V"] => Action::Version,
         [verb @ ("plan" | "apply"), item, names @ ..] => {
@@ -234,6 +251,10 @@ fn help(out: &mut impl Write) -> io::Result<()> {
     writeln!(
         out,
         "  a-la-carchy shortcut [plan] use|restore    Review your stock Lua binding"
+    )?;
+    writeln!(
+        out,
+        "  a-la-carchy signal [plan] enable|restore   Manage the Signal-only window rule"
     )?;
     writeln!(out, "\nOptional apps (exact package names):")?;
     for (id, label) in OPTIONAL {
@@ -657,6 +678,26 @@ fn shortcut_change(
     Ok(0)
 }
 
+fn signal_change(out: &mut impl Write, change: signal::Change, apply: bool) -> Result<u8, Failure> {
+    if apply {
+        safe_apply()?;
+    }
+    let Some(plan) = signal::preview(out, change)? else {
+        return Ok(0);
+    };
+    if !apply {
+        writeln!(out, "Preview only. Nothing was written.")?;
+        return Ok(0);
+    }
+    if fresh_confirmation(out, "Type APPLY to apply, or Enter to cancel: ")? != "APPLY" {
+        writeln!(out, "Cancelled. Nothing was written.")?;
+        return Ok(DECLINED);
+    }
+    plan.apply()?;
+    writeln!(out, "Verified: {}", change.title())?;
+    Ok(0)
+}
+
 #[derive(Debug)]
 enum Failure {
     Io(io::Error),
@@ -759,6 +800,7 @@ fn run(action: Action) -> Result<u8, Failure> {
         Action::ShortcutChange(change, apply) => {
             shortcut_change(&mut out, &mut stdin, &pm, change, apply)
         }
+        Action::SignalChange(change, apply) => signal_change(&mut out, change, apply),
         Action::Plan(request) => change(&mut out, &mut stdin, &pm, request, false),
         Action::Apply(request) => {
             safe_apply()?;
