@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone as utc_timezone
 import hashlib
 import json
 import re
+from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 MAX_SAFE = 9007199254740991
@@ -137,7 +138,7 @@ def validate_source(value, profile, persisted=False):
     if not isinstance(value['provider'], str) or value['provider'] not in PROVIDERS:
         raise ValueError('unsupported public provider')
     label(value['profile'])
-    if value['profile'] != profile or value['attribution'] != 'unattributed':
+    if (value['profile'] != profile and profile != 'default') or value['attribution'] != 'unattributed':
         raise ValueError('invalid public provenance')
     validate_counts(value['counts'])
 
@@ -146,14 +147,14 @@ def accounting_record(sources, profile):
     totals = {}
     for source in sources:
         if source.get('present', True):
-            provider = source['provider']
-            totals[provider] = count(totals.get(provider, 0) + source['counts']['total_tokens'])
+            scope = (source['profile'] if profile == 'default' else profile, source['provider'])
+            totals[scope] = count(totals.get(scope, 0) + source['counts']['total_tokens'])
     count(sum(totals.values()))
     public = []
-    for provider, total in sorted(totals.items()):
-        identity = json.dumps(['hermes-token-accounting/1', profile, provider], separators=(',', ':'))
+    for (owner, provider), total in sorted(totals.items()):
+        identity = json.dumps(['hermes-token-accounting/1', owner, provider], separators=(',', ':'))
         public.append({'id': hashlib.sha256(identity.encode()).hexdigest(), 'provider': provider,
-                       'profile': profile, 'attribution': 'unattributed',
+                       'profile': owner, 'attribution': 'unattributed',
                        'windows': {'today': None, 'week': None, 'history': total}})
     return {'id': 'hermes-token-accounting', 'contract': 'hermes-token-accounting/1',
             'schemaVersion': 1, 'readOnly': True, 'sources': public}
@@ -498,7 +499,7 @@ def observe(state, snapshot, *, observed_at, timezone):
             raise ValueError('backward or conflicting repeated observation')
         if now == before:
             return deepcopy(state)
-    updated = deepcopy(state)
+    updated: dict[str, Any] = deepcopy(state)
     updated.pop('transaction', None)
     before = instant(state['observedAt'])
     seconds = int((now - before).total_seconds())
@@ -511,6 +512,9 @@ def observe(state, snapshot, *, observed_at, timezone):
     for current in snapshot['sources']:
         source_id = current['id']
         old = state['sources'].get(source_id)
+        if old is not None and (not isinstance(old, dict) or
+                                (old['profile'], old['provider']) != (current['profile'], current['provider'])):
+            raise ValueError('history source provenance changed')
         current = {key: value for key, value in current.items() if key not in ('firstSeen', 'lastSeen')}
         source = deepcopy(old) if old else dict(deepcopy(current), firstObservedAt=timestamp,
                                                 baselineAt=timestamp, coverage=empty_coverage())

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt-in canonical SQLite feed. No Hermes imports, source discovery or credential loading.
+"""Opt-in canonical SQLite feed. No Hermes imports or credential loading.
 
 A mode=ro transaction includes committed WAL, unlike an immutable snapshot. SQLite
 may take locks and create/use WAL shared memory: this is NOT a zero-side-effect read.
@@ -13,6 +13,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import resource
 import signal
 import sqlite3
@@ -82,12 +83,17 @@ MAX_DB_BYTES = 1024 * 1024 * 1024
 MAX_DB_BYTES_CEILING = 8 * 1024 * 1024 * 1024
 MAX_SIDECAR_BYTES = 128 * 1024 * 1024
 SIDECARS = ('-wal', '-shm', '-journal')
+MAX_PROFILE_ENTRIES = 128
+MAX_PROFILE_STORES = 16
+PROFILE_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}')
 
 
-def acquire(path, adapter, profile, *, limit=MAX_DB_BYTES):
+def acquire(path, adapter, profile, *, limit=MAX_DB_BYTES, expected=None):
     """Fence source identity with an owned no-follow descriptor around SQLite's read."""
     path = Path(path)
     identity = source_identity(source_stat(path, adapter, limit=limit))
+    if expected is not None and identity != expected:
+        raise ValueError('source changed before SQLite open')
     with adapter.controlled_directory(path) as directory:
         fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         try:
@@ -225,20 +231,117 @@ def source_association(previous, stable, legacy):
     return {'sourceBinding':token, 'sourceIdentity':stable}
 
 
-def preflight(args, adapter):
-    limit = source_limit(args)
-    source = Path(args.source_db)
+def destinations(args, adapter):
     outputs = [Path(p) for p in (args.canonical_output, args.history_state, args.history_output, args.output)]
     locks = [outputs[0].with_name(outputs[0].name+'.lock'), outputs[1].with_name(outputs[1].name+'.lock')]
-    sidecars = [Path(str(source)+s) for s in SIDECARS]
     targets = [*outputs, *locks, *(adapter.temporary_path(p) for p in outputs),
                *(adapter.publication_lock_path(p) for p in outputs)]
+    return targets, locks[0]
+
+
+def profile_root(args, primary):
+    if getattr(args, 'single_profile', False) or args.profile != 'default' or primary.name != 'state.db':
+        return None
+    return primary.parent/'profiles'
+
+
+def preflight(args, adapter, *, stores=None):
+    limit = source_limit(args)
+    source = Path(args.source_db)
+    targets, lock = destinations(args, adapter)
+    root = profile_root(args, source)
+    if root is not None and any(p.parent.parent == root and PROFILE_NAME.fullmatch(p.parent.name)
+                                and p.name in ('state.db', *(f'state.db{s}' for s in SIDECARS)) for p in targets):
+        raise ValueError('exports must differ from all profile stores')
+    inputs = [source, *(path for path, _ in (stores or {}).values())]
+    sidecars = [Path(str(source)+s) for s in SIDECARS]
     # All internal cleanup paths join the alias set BEFORE SQLite open/lock creation.
-    adapter.reject_aliases(source, *sidecars, *targets)
+    adapter.reject_aliases(*inputs, *(Path(str(p)+s) for p in inputs for s in SIDECARS), *targets)
     for path in targets: adapter.fingerprint(path)
     identity = source_identity(source_stat(source, adapter, limit=limit))
     for path in sidecars: source_stat(path, adapter, optional=True, limit=MAX_SIDECAR_BYTES)
-    return identity, locks[0]
+    return identity, lock
+
+
+def discover_profiles(args, adapter, primary):
+    """Find initialized, owned sibling Hermes stores without following directory aliases."""
+    root = profile_root(args, primary)
+    if root is None:
+        return {}, 0
+    stores, unavailable = {}, 0
+    try:
+        with adapter.controlled_directory(root/'state.db') as directory, os.scandir(directory) as entries:
+            for i, entry in enumerate(entries):
+                if i >= MAX_PROFILE_ENTRIES:
+                    raise ValueError('Hermes profile directory exceeded its bound')
+                if entry.name == 'default' or not PROFILE_NAME.fullmatch(entry.name) or not entry.is_dir(follow_symlinks=False):
+                    continue
+                path = root/entry.name/'state.db'
+                try:
+                    info = source_stat(path, adapter, optional=True, limit=source_limit(args))
+                    if info is None:
+                        continue  # A profile that has not started Hermes has no ledger.
+                    for suffix in SIDECARS:
+                        source_stat(Path(str(path)+suffix), adapter, optional=True, limit=MAX_SIDECAR_BYTES)
+                except TimeoutError:
+                    raise  # Never absorb the process-wide deadline.
+                except (OSError, ValueError):
+                    unavailable += 1
+                    continue
+                stores[entry.name] = (path, source_identity(info))
+                if len(stores) > MAX_PROFILE_STORES:
+                    raise ValueError('too many Hermes profile stores')
+    except FileNotFoundError:
+        pass  # Normal for a single-agent Hermes installation.
+    return stores, unavailable
+
+
+def profile_bindings(previous):
+    saved = previous.get('profileBindings', {}) if previous is not None else {}
+    if (not isinstance(saved, dict) or len(saved) > MAX_PROFILE_STORES
+            or any(name == 'default' or not PROFILE_NAME.fullmatch(name) or
+                   not isinstance(pin, str) or not re.fullmatch(r'[0-9a-f]{64}', pin)
+                   for name, pin in saved.items())):
+        raise ValueError('invalid supplemental source associations')
+    return dict(saved)
+
+
+def supplemental_rows(args, adapter, stores, bindings):
+    acquired, unavailable = {}, 0
+    for name, (path, identity) in sorted(stores.items()):
+        try:
+            stable = stable_identity(path, adapter, identity)['digest']
+            if name in bindings and bindings[name] != stable:
+                raise ValueError('supplemental source association changed')
+            rows = acquire(path, adapter, name, limit=source_limit(args), expected=identity)
+        except TimeoutError:
+            raise
+        except (OSError, ValueError, sqlite3.Error):
+            # Do not replace a prior binding or substitute a measured zero. The
+            # history accumulator records unavailable previously present rows as missing.
+            unavailable += 1
+            continue
+        bindings[name] = stable
+        acquired[name] = rows
+    if len(bindings) > MAX_PROFILE_STORES:
+        raise ValueError('too many retained Hermes profile associations')
+    return acquired, unavailable
+
+
+def unique_rows(adapter, primary, rows, profiles, state):
+    """Keep the observed owner across copies; never sum diverged replicas."""
+    seen = {}
+    previous = state['sources'] if state is not None else {}
+    for name, entries in ((primary, rows), *profiles.items()):
+        for row in entries:
+            key = adapter.usage_identity(row[field] for field in adapter.KEY_FIELDS)
+            owner = previous.get(key)
+            if key in seen or (owner is not None and owner['profile'] != name):
+                continue
+            seen[key] = row if name == primary else dict(row, sourceProfile=name)
+            if len(seen) > adapter.MAX_HISTORY_SOURCES:
+                raise ValueError('too many canonical history sources')
+    return list(seen.values())
 
 
 @contextmanager
@@ -261,12 +364,13 @@ def run(args):
     history.label(args.profile)
     history.calendar_zone(args.timezone)
     if args.observed_at is not None: history.instant(args.observed_at)
-    identity, lock = preflight(args, adapter)
+    source = Path(args.source_db)
+    stores, unavailable = discover_profiles(args, adapter, source)
+    identity, lock = preflight(args, adapter, stores=stores)
     with feed_lock(lock, adapter):
         # Recheck after acquisition: another cooperating feed cannot race this sample.
-        if preflight(args, adapter)[0] != identity:
+        if preflight(args, adapter, stores=stores)[0] != identity:
             raise ValueError('source replaced before acquisition')
-        source = Path(args.source_db)
         stable = stable_identity(source, adapter, identity)
         preimage = adapter.fingerprint(args.canonical_output)
         binding = {'feed':'hermes-canonical-feed/1',
@@ -285,11 +389,24 @@ def run(args):
             raise ValueError('existing history without feed association')
         binding.update(source_association(previous, stable, digest([str(source),*identity])))
         state, state_preimage = adapter.read_history_state(history, args.history_state)
+        pinned = profile_bindings(previous)
+        if state is not None and any(s['profile'] != args.profile and s['profile'] not in pinned
+                                     for s in state['sources'].values()):
+            raise ValueError('existing history without supplemental source association')
         rows = acquire(source, adapter, args.profile, limit=limit)
         if source_identity(source_stat(source, adapter, limit=limit)) != identity:
             raise ValueError('source replaced during acquisition')
         for suffix in SIDECARS:
             source_stat(Path(str(source)+suffix), adapter, optional=True, limit=MAX_SIDECAR_BYTES)
+        extra, failures = supplemental_rows(args, adapter, stores, pinned)
+        if unavailable or failures:
+            print(f'Canonical accounting skipped {unavailable + failures} unavailable supplemental profile store(s).',
+                  file=sys.stderr)
+        if pinned:
+            binding['profileBindings'] = pinned
+            rows = unique_rows(adapter, args.profile, rows, extra, state)
+            if source_identity(source_stat(source, adapter, limit=limit)) != identity:
+                raise ValueError('source replaced during acquisition')
         observed_at = args.observed_at or datetime.now(utc_timezone.utc).replace(microsecond=0).isoformat()
         # All semantic input/history checks run before canonical publication.
         expected_snapshot = adapter.canonical_snapshot(rows,args.profile)
@@ -369,8 +486,9 @@ def refusal_code(error):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--source-db', type=Path, required=True, help='explicit canonical SQLite source; never discovered')
+    parser.add_argument('--source-db', type=Path, required=True, help='explicit primary canonical SQLite source')
     parser.add_argument('--profile', required=True, help='safe public provenance, not credential identity')
+    parser.add_argument('--single-profile', action='store_true', help='do not discover sibling profiles of the default state.db')
     parser.add_argument('--timezone', required=True, help='explicit IANA calendar timezone')
     parser.add_argument('--canonical-output', type=Path, required=True, help='private sanitized canonical export')
     parser.add_argument('--history-state', type=Path, required=True)

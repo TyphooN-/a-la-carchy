@@ -111,6 +111,16 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual(self.state.stat().st_mode & 0o777,0o600)
         self.assertEqual(self.output.stat().st_mode & 0o777,0o600)
 
+    def test_other_profiles_do_not_calibrate_default_profile_quota(self):
+        self.inputs()
+        doc = json.loads(self.canonical.read_bytes())
+        doc['rows'].append(dict(doc['rows'][0], session_id='f'*64, sourceProfile='other-profile'))
+        private_json(self.canonical, doc)
+        self.cli()
+        counters = json.loads(self.state.read_bytes())['anchor']['counters']
+        self.assertEqual(len(counters), 1)
+        self.assertEqual(next(iter(counters.values()))['input_tokens'], self.counter)
+
     def advance(self, principal=A, points=2, tokens=20000, seconds=600):
         self.time += seconds
         self.counter += tokens

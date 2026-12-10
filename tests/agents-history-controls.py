@@ -38,6 +38,8 @@ def projected(case='initial'):
             for i, (provider, endpoint) in enumerate([
                 ('anthropic', 'https://api.anthropic.com'),
                 ('openai-codex', 'https://api.openai.com/v1')])]
+    if case == 'profiles':
+        rows[1]['sourceProfile'] = 'other-profile'
     initial = history.observe(None, accounting.canonical_snapshot(rows, 'default'),
                               observed_at='2024-02-29T15:00:00Z', timezone='UTC')
     changes = [dict(input_tokens=10, output_tokens=5, cache_read_tokens=2,
@@ -51,7 +53,7 @@ def projected(case='initial'):
             row[field] = previous + value
     final = history.observe(initial, accounting.canonical_snapshot(rows, 'default'),
                             observed_at='2024-02-29T15:05:00Z', timezone='UTC')
-    if case == 'initial':
+    if case in ('initial', 'profiles'):
         return history.project_history(final)
     assert case in ('updated', 'removed', 'expanded', 'zero', 'partial')
     previous_input = rows[0]['input_tokens']
@@ -180,6 +182,15 @@ console.log(JSON.stringify(rows));
 
 
 class ControlsTests(unittest.TestCase):
+    def test_mixed_profiles_draw_both_sources_and_keep_their_labels(self):
+        data = projected('profiles')
+        view = selected(data, dict(mode='multiple'))
+        self.assertEqual(view['state'], 'observed')
+        self.assertEqual(len(view['selectedSources']), 2)
+        self.assertEqual({source['label'].split(' · ')[1] for source in view['sources']},
+                         {'default', 'other-profile'})
+        self.assertEqual(view['bars'][-1]['value'], 50)
+
     def test_generated_week_labels_are_compact(self):
         panel = generated_panel()
         self.assertNotIn('Monday week', panel)

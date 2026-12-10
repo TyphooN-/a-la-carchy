@@ -226,6 +226,97 @@ class FeedTests(unittest.TestCase):
             if values[i] in ('--source-db','--canonical-output','--history-state','--history-output','--output')
             else values[i+1] for i in range(0,len(values),2)})
 
+    def profile_database(self, name, *rows):
+        directory = self.root/'profiles'/name
+        directory.mkdir(parents=True, mode=0o700)
+        path = directory/'state.db'
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript(SCHEMA)
+            for value in rows:
+                insert(db, value)
+            db.commit()
+        path.chmod(0o600)
+        return path
+
+    def test_default_feed_discovers_profiles_and_baselines_new_unique_usage(self):
+        self.dbpath = self.root/'state.db'
+        primary = self.database()
+        panel = self.profile_database('panel', row(input_tokens=900), row(session_id='PANEL_ONLY', input_tokens=200))
+        for at in ('2024-03-04T10:00:00Z', '2024-03-04T10:01:00Z'):
+            if at.endswith('01:00Z'):
+                primary.execute('UPDATE session_model_usage SET input_tokens=107')
+                primary.commit()
+                with closing(sqlite3.connect(panel)) as db:
+                    db.execute('UPDATE session_model_usage SET input_tokens=211 WHERE session_id=?', ('PANEL_ONLY',))
+                    db.commit()
+                self.profile_database('new-profile', row(session_id='NEW_ONLY', input_tokens=1000))
+            result = self.cli(self.options(at))
+            self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads(self.state.read_bytes())
+        counts = {source['profile']: source['counts']['input_tokens'] for source in state['sources'].values()}
+        self.assertEqual(len(state['sources']), 3)
+        self.assertEqual(counts, {'default': 107, 'panel': 211, 'new-profile': 1000})
+        self.assertEqual(state['coverage']['observed']['total_tokens'], 18)
+        history = json.loads(self.history.read_bytes())
+        self.assertEqual(sum(cell['counts']['total_tokens'] for cell in history['buckets']['day'][0]['sources']), 18)
+        anchors = json.loads(self.canonical.read_bytes())['profileBindings']
+        self.assertEqual(set(anchors), {'panel','new-profile'})
+        self.assertEqual({source['profile']: source['windows']['history']
+                          for source in json.loads(self.usage.read_bytes())['sources']},
+                         {'default': 162, 'panel': 266, 'new-profile': 1055})
+
+    def test_replaced_profile_does_not_stop_default_or_reassign_copied_sessions(self):
+        self.dbpath = self.root/'state.db'
+        primary = self.database()
+        panel = self.profile_database('panel', row(session_id='PANEL_ONLY', input_tokens=200))
+        result = self.cli()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        panel.rename(panel.with_name('preserved.db'))
+        with closing(sqlite3.connect(panel)) as db:
+            db.executescript(SCHEMA)
+            insert(db, row(session_id='PANEL_ONLY', input_tokens=2000)); db.commit()
+        panel.chmod(0o600)
+        insert(primary, row(session_id='PANEL_ONLY', input_tokens=2000)); primary.commit()
+        result = self.cli(self.options('2024-03-04T10:01:00Z'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads(self.state.read_bytes())
+        sources = {source['profile']: source for source in state['sources'].values()}
+        self.assertEqual(len(state['sources']), 2)
+        self.assertTrue(sources['default']['present'])
+        self.assertFalse(sources['panel']['present'])
+        self.assertEqual(sources['panel']['counts']['input_tokens'], 200)
+        self.assertEqual(state['coverage']['observed']['total_tokens'], 0)
+        self.assertIn('skipped 1 unavailable supplemental profile', result.stderr)
+
+    def test_explicit_single_profile_does_not_read_discovered_databases(self):
+        self.dbpath = self.root/'state.db'
+        self.database()
+        self.profile_database('panel', row(session_id='PANEL_ONLY'))
+        result = self.cli(self.options() + ['--single-profile'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads(self.state.read_bytes())
+        self.assertEqual([s['profile'] for s in state['sources'].values()], ['default'])
+        self.assertNotIn('profileBindings', json.loads(self.canonical.read_bytes()))
+
+    def test_supplemental_source_target_alias_is_refused_before_open_or_read(self):
+        self.dbpath = self.root/'state.db'
+        self.database()
+        panel = self.profile_database('panel', row(session_id='PANEL_ONLY'))
+        feed = load()
+        adapter = feed.adapter_module()
+        args = self.arguments()
+        args.canonical_output = panel
+        with (patch.object(feed, 'adapter_module', return_value=adapter),
+              patch.object(feed.sqlite3, 'connect') as connect,
+              patch.object(feed, 'feed_lock') as lock,
+              patch.object(adapter, 'fingerprint') as fingerprint):
+            with self.assertRaisesRegex(ValueError, 'must differ'):
+                feed.run(args)
+        lock.assert_not_called()
+        fingerprint.assert_not_called()
+        connect.assert_not_called()
+        self.assertEqual(list(self.out.iterdir()), [])
+
     def test_preopen_alias_and_private_source_guards(self):
         self.database()
         feed = load(); adapter = feed.adapter_module()

@@ -1082,8 +1082,8 @@ def transform_main(text):
     text = replace_once(text, "import Quickshell.Io\n", 'import Quickshell.Io\nimport "History.js" as History\n')
     text = replace_once(text, '  Instantiator {\n    id: agentInstantiator', HISTORY_MAIN + CALIBRATION_MAIN + '  Instantiator {\n    id: agentInstantiator')
     # The private router record remains outside `agents` and never starts sync.
-    # Genuine native Local transcripts retain their normal file reader, with
-    # a separate display identity and admission that refuses misplaced router data.
+    # Genuine native Local transcripts retain their normal file reader and
+    # sync admission, which refuses misplaced router data.
     text = replace_once(text, '      if (name.slice(-5) === ".json") ids.push(name.slice(0, -5))',
                         '      if (/^[A-Za-z0-9_-]+[.]json$/.test(name) && name !== "local-transcripts.json" && name !== "codex.json"\n'
                         '          && (!hermesId(name.slice(0, -5)) || hermesEntry(name.slice(0, -5)))) ids.push(name.slice(0, -5))')
@@ -1123,6 +1123,12 @@ def transform_main(text):
     inventory_main = HERMES_INVENTORY_MAIN.replace('__HERMES_PROVIDER_LABELS__', json.dumps(contract['PROVIDER_LABELS']))
     inventory_main = inventory_main.replace('__HERMES_REASONS__', json.dumps(contract['REASONS']))
     text = replace_once(text, '  function displayProvider(record) {', inventory_main + NATIVE_LOCAL_FUNCTIONS + '  function displayProvider(record) {')
+    # Suppress both native and synced transcript cards at display admission.
+    # The reader and wire snapshot stay intact; the private router keeps id local.
+    if '  function providerHasData(p) {' in text:
+        text = replace_once(text, '  function providerHasData(p) {',
+                            '  function providerHasData(p) {\n'
+                            '    if (!p || p.providerId === "local-transcripts" || p.sourceKind === "native-local-transcripts") return false')
     if '      if (!record || !record.id) continue\n      var id = String(record.id)' in text:
         text = replace_once(text, '      if (!record || !record.id) continue\n      var id = String(record.id)',
                             '      if (!record || !record.id || !hermesRecordAdmitted(record)) continue\n'

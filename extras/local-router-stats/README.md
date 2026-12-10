@@ -268,14 +268,13 @@ and synced aggregation. Unknown days are not converted into zero-filled remote
 aggregates.
 
 Native `usage/local.json` is a different source: session transcripts collected by
-Omarchy itself. A genuine current-native record is retained as **Local transcripts**
-(display identity `local-transcripts`), with its model-usage/history fields intact.
-Its stored and sync identity remains `local`; snapshots add the source-kind marker
-`native-local-transcripts`. Existing native snapshots remain compatible. The two
-sources have independent enable settings and are never added together: the native
-transcript row is excluded from the additive Cloud + router token header. Its own
-history remains available in its separate read-only section. The alias filename
-`local-transcripts.json` is reserved, not another collector input.
+Omarchy itself. The managed widget hides transcript history from the display,
+including when it is available only from sync. It keeps the native file reader and
+wire identity `local`; snapshots retain the `native-local-transcripts` source-kind
+marker and existing native snapshots remain compatible. Transcript counts are not
+added to the Cloud + router token header. This does not hide the dedicated llama.cpp
+router observer or delete transcript data. The alias filename `local-transcripts.json`
+is reserved, not another collector input.
 
 Filename alone does not admit a native transcript: the current record contract
 requires schema version 1, prompt statistics and device scope, with no router-live

@@ -127,15 +127,20 @@ ShellRoot {
   }
   function check(s) {
     var c = root.control
-    if (s.nativeCount !== (c.native ? 1 : 0) || s.routerCount !== (c.router ? 1 : 0)) return false
+    var mode = Quickshell.env("TRANSCRIPT_MODE")
+    var showNative = c.native && mode.indexOf("stock") === 0
+    if (s.nativeCount !== (showNative ? 1 : 0) || s.routerCount !== (c.router ? 1 : 0)) return false
     if (s.discovered.indexOf("local-transcripts") >= 0) return false
-    if (c.native) {
+    if (showNative) {
       if (!s.native || s.native.todayTotalTokens !== c.value || s.native.totalSessions !== 2) return false
       if (JSON.stringify(Object.keys(s.native.modelUsage).sort()) !== JSON.stringify(c.models)) return false
       if (s.native.hasPromptStats !== true || s.native.localLive) return false
+
+    }
+    if (c.native) {
+      if (!s.rawNativeRecord || s.rawNativeRecord.todayTotalTokens !== c.value || s.rawNativeRecord.totalSessions !== 2) return false
       if (!s.wire.local || s.wire.local.modelUsage[c.models[0]].inputTokens !== (c.value === 59 ? 42 : 40)) return false
-      if (Quickshell.env("TRANSCRIPT_MODE").indexOf("stock") !== 0) {
-        if (s.native.sourceKind !== "native-local-transcripts" || s.native.readOnly !== true) return false
+      if (mode.indexOf("stock") !== 0) {
         if (s.wire.local.sourceKind !== "native-local-transcripts") return false
       }
     } else if (s.wire.local) return false

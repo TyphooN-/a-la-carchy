@@ -100,7 +100,7 @@ function validateHistory(data) {
                    && ['localtime','posixrules'].indexOf(data.timezone)<0 && !/^(posix|right)\//.test(data.timezone));
     var start=instant(data.startedAt), end=instant(data.observedAt); requireHistory(start<=end); safe(data.generation);
     requireHistory(Array.isArray(data.sources) && data.sources.length<=512);
-    var sources=Object.create(null), retained=Object.create(null), summed=zeroCounts(), coverageEvents={}, profile=null;
+    var sources=Object.create(null), retained=Object.create(null), summed=zeroCounts(), coverageEvents={};
     for (var st=0;st<statuses.length;st++) coverageEvents[statuses[st]]=0;
     var sumUnallocated={},sumPruned={},prunedEvents=0;
     for (var gi=0;gi<grains.length;gi++) {sumUnallocated[grains[gi]]=zeroCounts();sumPruned[grains[gi]]=zeroCounts();}
@@ -109,7 +109,7 @@ function validateHistory(data) {
         shape(s,['id','provider','profile','attribution','counts','present','firstObservedAt','lastObservedAt','baselineAt','coverage']);
         requireHistory(typeof s.id==='string' && /^[a-f0-9]{64}$/.test(s.id) && !sources[s.id]);
         requireHistory(providers.indexOf(s.provider)>=0 && typeof s.profile==='string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(s.profile));
-        if (profile===null) profile=s.profile; requireHistory(s.profile===profile && s.attribution==='unattributed' && typeof s.present==='boolean');
+        requireHistory(s.attribution==='unattributed' && typeof s.present==='boolean');
         counts(s.counts); var first=instant(s.firstObservedAt), last=instant(s.lastObservedAt), baseline=instant(s.baselineAt);
         requireHistory(start<=first && first<=baseline && baseline<=last && last<=end);
         publicCoverage(s.coverage,true); sources[s.id]=s; retained[s.id]={};

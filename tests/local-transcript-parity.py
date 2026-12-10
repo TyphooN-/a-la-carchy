@@ -95,20 +95,16 @@ class NativeTranscriptParityTests(unittest.TestCase):
                 self.assertEqual(provider['totalSessions'], 2)
                 self.assertEqual(result['snapshot']['providers']['local']['modelUsage'], native_record()['modelUsage'])
 
-    def test_generated_consumer_preserves_native_history_without_router(self):
+    def test_generated_consumer_keeps_native_history_off_the_display(self):
         for name in ('running-shell', 'packaged-shell'):
             with self.subTest(source=name):
                 source = NATIVE/name/'plugins/agents'
                 rendered = STAGER.render(source, 'parity.agents')
                 result = evaluate(rendered['Main.qml'], native_record())
-                native = [p for p in result['providers'] if NATIVE_MODEL in p['modelUsage']]
-                self.assertEqual(len(native), 1,
-                                 'Valid native Local ledger lost by generated discovery/provider consumer')
-                self.assertEqual(native[0]['modelUsage'], native_record()['modelUsage'])
-                self.assertEqual(native[0]['recentDays'], native_record()['recentDays'])
-                self.assertEqual(native[0]['totalSessions'], 2)
-                self.assertEqual(native[0]['providerId'], 'local-transcripts')
-                self.assertIn(native[0], result['subscribed'], 'Native history has no accessible panel section')
+                self.assertEqual(result['providers'], [], 'Native transcripts must not be displayed')
+                self.assertEqual(result['subscribed'], [])
+                self.assertEqual(result['ids'], ['local'])
+                self.assertEqual(result['snapshot']['providers']['local']['modelUsage'], native_record()['modelUsage'])
 
     def test_router_overlap_does_not_add_native_transcript_ledger(self):
         source = NATIVE/'running-shell/plugins/agents'
@@ -122,7 +118,7 @@ class NativeTranscriptParityTests(unittest.TestCase):
         baseline = evaluate(main, None, router)
         self.assertEqual([p['providerId'] for p in baseline['providers']], ['local'])
         together = evaluate(main, native_record(), router)
-        self.assertEqual({p['providerId'] for p in together['providers']}, {'local', 'local-transcripts'})
+        self.assertEqual(together['providers'], baseline['providers'])
         self.assertEqual(together['totals']['total'], baseline['totals']['total'],
                          'Native transcript history overlaps router telemetry and must not be added to it')
         self.assertEqual(together['totals']['cloud'], baseline['totals']['cloud'])
@@ -152,7 +148,7 @@ class NativeTranscriptParityTests(unittest.TestCase):
         self.assertNotIn('localLive', row)
         self.assertNotIn('local-transcripts', together['snapshot']['providers'])
 
-    def test_native_sync_only_source_is_accessible_and_private_sync_is_refused(self):
+    def test_native_sync_only_source_is_hidden_and_private_sync_is_refused(self):
         source = NATIVE/'running-shell/plugins/agents'
         stock = (source/'Main.qml').read_text()
         wire = evaluate(stock, native_record())['snapshot']
@@ -164,9 +160,7 @@ class NativeTranscriptParityTests(unittest.TestCase):
             'cacheReadInputTokens': 0, 'cacheCreationInputTokens': 0}})
         main = STAGER.render(source, 'parity.agents')['Main.qml']
         result = evaluate(main, snapshots=[wire])
-        self.assertEqual([p['providerId'] for p in result['providers']], ['local-transcripts'])
-        self.assertEqual(result['providers'][0]['modelUsage'], stock_synced['modelUsage'])
-        self.assertTrue(result['providers'][0]['syncEnabled'])
+        self.assertEqual(result['providers'], [])
         bad = json.loads(json.dumps(wire))
         bad['providers']['local'].update(hasPromptStats=False, localLive={'contract': 'local-task-rates/1'})
         self.assertEqual(evaluate(main, snapshots=[bad])['providers'], [])
@@ -175,23 +169,22 @@ class NativeTranscriptParityTests(unittest.TestCase):
         source = NATIVE/'running-shell/plugins/agents'
         main = STAGER.render(source, 'parity.agents')['Main.qml']
         result = evaluate(main, native_record(), settings={'providers': {'local': {'enabled': False}}})
-        self.assertEqual([p['providerId'] for p in result['providers']], ['local-transcripts'])
+        self.assertEqual(result['providers'], [])
         self.assertIn('local', result['snapshot']['providers'])
         result = evaluate(main, native_record(), settings={'providers': {'local-transcripts': {'enabled': False}}})
         self.assertEqual(result['providers'], [])
         self.assertNotIn('local', result['snapshot']['providers'])
 
-    def test_canonical_counterpart_preserves_native_and_private_sources(self):
+    def test_canonical_counterpart_hides_transcripts_but_retains_the_wire_record(self):
         main = (Path(os.environ['OMARCHY_PATH'])/'shell/plugins/agents/Main.qml').read_text()
         result = evaluate(main, native_record())
-        self.assertEqual([p['providerId'] for p in result['providers']], ['local-transcripts'])
-        self.assertEqual(result['providers'][0]['modelUsage'], native_record()['modelUsage'])
-        self.assertIn(result['providers'][0], result['subscribed'])
+        self.assertEqual(result['providers'], [])
+        self.assertEqual(result['subscribed'], [])
         self.assertEqual(result['snapshot']['providers']['local']['modelUsage'], native_record()['modelUsage'])
         router = native_record() | {'readOnly': True, 'hasPromptStats': False,
                                    'localLive': {'contract': 'local-task-rates/1', 'models': []}}
         result = evaluate(main, native_record(), router)
-        self.assertEqual({p['providerId'] for p in result['providers']}, {'local', 'local-transcripts'})
+        self.assertEqual([p['providerId'] for p in result['providers']], ['local'])
         self.assertEqual(result['snapshot']['providers']['local']['sourceKind'], 'native-local-transcripts')
         misplaced = evaluate(main, router)
         self.assertEqual(misplaced['providers'], [])
@@ -210,16 +203,14 @@ class NativeTranscriptParityTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'unsupported Agents source'):
                     STAGER.transform_main(mutated)
 
-    def test_canonical_sync_only_matches_stock_native_source(self):
+    def test_canonical_sync_only_transcripts_are_hidden(self):
         source = NATIVE/'running-shell/plugins/agents'
         stock = (source/'Main.qml').read_text()
         wire = evaluate(stock, native_record())['snapshot']
-        expected = evaluate(stock, snapshots=[wire])['providers'][0]
+        self.assertEqual([p['providerId'] for p in evaluate(stock, snapshots=[wire])['providers']], ['local'])
         main = (Path(os.environ['OMARCHY_PATH'])/'shell/plugins/agents/Main.qml').read_text()
         result = evaluate(main, snapshots=[wire])
-        self.assertEqual([p['providerId'] for p in result['providers']], ['local-transcripts'])
-        self.assertEqual(result['providers'][0]['modelUsage'], expected['modelUsage'])
-        self.assertTrue(result['providers'][0]['syncEnabled'])
+        self.assertEqual(result['providers'], [])
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

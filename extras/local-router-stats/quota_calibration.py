@@ -176,7 +176,8 @@ def canonical_snapshot(adapter, path, profile, now):
         raise ValueError('canonical feed stale or future')
     # Reuse maintained canonical semantics; never reinterpret provider token buckets.
     snapshot = adapter.canonical_snapshot(record.get('rows'), profile)
-    counters = {s['id']:s['counts'] for s in snapshot['sources'] if s['provider'] == 'openai-codex'}
+    counters = {s['id']:s['counts'] for s in snapshot['sources']
+                if s['provider'] == 'openai-codex' and s['profile'] == profile}
     return binding, at, counters
 
 

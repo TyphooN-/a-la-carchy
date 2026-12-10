@@ -346,11 +346,15 @@ apply to both files. See [managed installation](../agents-clone/README.md).
 
 ## Explicit canonical feed (opt-in, dormant delivery)
 
-`canonical_feed.py` is the separate producer for **explicitly selected** canonical
-SQLite sources. It imports only stdlib and the owned adapter/history siblings; it
-never launches Hermes, reads credentials/config, bootstraps a profile, runs
-migrations, queries HTTP, or discovers a database. The older collector `--input`
-option remains detached input; it is not reinterpreted as a live database.
+`canonical_feed.py` starts from an **explicitly selected primary** canonical SQLite
+source. When that source is `state.db` and `--profile default` is selected, each poll
+also discovers owned `profiles/<name>/state.db` stores relative to the same Hermes
+home. A new profile is included once it has an initialized, supported usage ledger.
+`--single-profile` disables discovery, as does selecting a non-default profile or a
+different primary filename. The feed imports only stdlib and the owned adapter and
+history siblings; it never launches Hermes, reads credentials/config, bootstraps a
+profile, runs migrations, or queries HTTP. The older collector `--input` option
+remains detached input; it is not reinterpreted as a live database.
 
 The supported maintained contracts are **schema versions 31, 32 and 33**, with the ordinary
 18-column `session_model_usage` table, its declared types/nullability, and the
@@ -376,6 +380,18 @@ ledger coverage is narrower than all possible runtime activity: pending token
 writer queues, failed accounting writes and summary-only residuals are not
 invented. Cache/input/output/reasoning units and conservative Local/unknown-route
 exclusion remain the existing adapter's rules.
+
+Copies of a canonical ledger row across profiles are deduplicated by its existing
+session/model/route identity, not by matching token counts. The history journal
+keeps the originally observed owner for each retained identity; for a new duplicate
+the primary wins, then the first profile by name. Diverged copies are not added or
+substituted for a missing owner. A newly observed identity contributes to cumulative
+usage immediately but its prior tokens are not dated. An unavailable or replaced
+supplemental store does not stop healthy stores, substitute zeroes, or rebind the
+recorded owner; the previous binding and dated history are retained. An unavailable
+primary still fails closed. Discovery scans at most 128 directory entries and
+retains at most 16 supplemental store bindings. Existing per-store read limits and
+the combined 512-identity history limit still apply.
 
 A single `mode=ro` SQLite connection and explicit read transaction establish one
 committed schema/ledger view, including committed WAL. Normal concurrent WAL
@@ -406,8 +422,10 @@ No raw session ID, model name, endpoint, task, message or credential is exported
 The adapter reads that real JSON export and produces the **existing** `usage.json`
 and `history.json`; the feed does not implement a second history accumulator.
 Public identity remains provider/profile aggregate and **unattributed**, never a
-per-credential claim. The private journal still contains explicit destination
-paths and must not be published to the UI or native sync directories.
+per-credential claim. The private export records bounded supplemental profile
+labels and their boot-stable source digests, not their paths. The private journal
+still contains explicit destination paths and must not be published to the UI or
+native sync directories.
 
 Without `--observed-at`, the CLI samples the UTC clock at acquisition completion,
 with second precision. An explicit instant is accepted for controlled replay or

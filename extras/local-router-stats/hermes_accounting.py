@@ -98,9 +98,21 @@ def cloud_route(provider, base_url):
         return False
 
 
-def project(rows, profile, *, _history_sources=None):
+def profile_label(profile):
     if not isinstance(profile, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}', profile):
         raise ValueError('invalid profile label')
+    return profile
+
+
+def usage_identity(key):
+    # Preserve the canonical feed's existing normalized ledger key. Profile
+    # paths are provenance, not part of the identity of a copied ledger row.
+    identity = json.dumps(list(key), sort_keys=True, separators=(',', ':'), allow_nan=False)
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
+def project(rows, profile, *, _history_sources=None):
+    profile_label(profile)
     if not isinstance(rows, list) or len(rows) > MAX_ROWS:
         raise ValueError('invalid rows')
     totals, seen = {}, set()
@@ -134,20 +146,20 @@ def project(rows, profile, *, _history_sources=None):
         provider = admitted_provider(row['billing_provider'], row['billing_base_url'])
         if provider is None:
             continue
-        totals[provider] = safe_count(totals.get(provider, 0) + total)
+        owner = profile_label(row.get('sourceProfile', profile))
+        if owner != profile and profile != 'default':
+            raise ValueError('supplemental ownership requires the default feed')
+        scope = (owner, provider)
+        totals[scope] = safe_count(totals.get(scope, 0) + total)
         if _history_sources is not None:
             if len(_history_sources) >= MAX_HISTORY_SOURCES:
                 raise ValueError('too many observed history sources')
-            # Preserve the existing incoming KEY_FIELDS fingerprint, with no
-            # profile/domain prefix. canonical_feed supplies normalized fields;
-            # changing this fingerprint would invalidate retained source IDs.
-            identity = json.dumps(list(key), sort_keys=True, separators=(',', ':'), allow_nan=False)
             counts = {field: row[field] for field in COUNTERS}
             counts.update(prompt_tokens=safe_count(sum(row[field] for field in
                                                       ('input_tokens', 'cache_read_tokens', 'cache_write_tokens'))),
                           total_tokens=total)
-            entry = {'id': hashlib.sha256(identity.encode()).hexdigest(),
-                     'provider': provider, 'profile': profile,
+            entry = {'id': usage_identity(key),
+                     'provider': provider, 'profile': owner,
                      'attribution': 'unattributed', 'counts': counts}
             # Preserve optional lifetime metadata for compatibility only. It never
             # dates a baseline or participates in the stable snapshot digest.
@@ -159,10 +171,10 @@ def project(rows, profile, *, _history_sources=None):
     if len(totals) > MAX_SOURCES:
         raise ValueError('too many sources')
     sources = []
-    for provider, total in sorted(totals.items()):
-        identity = json.dumps(['hermes-token-accounting/1', profile, provider], separators=(',', ':'))
+    for (owner, provider), total in sorted(totals.items()):
+        identity = json.dumps(['hermes-token-accounting/1', owner, provider], separators=(',', ':'))
         sources.append({'id': hashlib.sha256(identity.encode()).hexdigest(), 'provider': provider,
-                        'profile': profile, 'attribution': 'unattributed',
+                        'profile': owner, 'attribution': 'unattributed',
                         'windows': {'today': None, 'week': None, 'history': total}})
     return {'id': 'hermes-token-accounting', 'contract': 'hermes-token-accounting/1',
             'schemaVersion': 1, 'readOnly': True, 'sources': sources}
