@@ -408,7 +408,8 @@ def validate_state(state):
                 if not set(values) <= set(sources):
                     raise ValueError('unknown bucket sources')
             duration = int((ending - beginning).total_seconds())
-            for identity, cell in values.items():
+            items = values if version == 2 else values.items()
+            for identity, cell in items:
                 if version == 2:
                     if isinstance(cell, list) and len(cell) == 2:
                         if not 0 < count(cell[1]) <= count(cell[0]) <= duration:
