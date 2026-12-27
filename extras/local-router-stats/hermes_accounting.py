@@ -39,7 +39,9 @@ CLOUD_HOSTS = {
     'anthropic': ('api.anthropic.com',), 'openrouter': ('openrouter.ai',),
     'google': ('generativelanguage.googleapis.com',), 'gemini': ('generativelanguage.googleapis.com',),
     'groq': ('api.groq.com',), 'deepseek': ('api.deepseek.com',),
-    'nous': ('inference-api.nousresearch.com',), 'xai': ('api.x.ai',),
+    'nous': ('inference-api.nousresearch.com',),
+    # Hermes sends Grok sign-ins through the CLI proxy; API keys stay on api.x.ai.
+    'xai': ('api.x.ai', 'cli-chat-proxy.grok.com'),
     'mistral': ('api.mistral.ai',), 'cerebras': ('api.cerebras.ai',),
     'together': ('api.together.xyz',), 'fireworks': ('api.fireworks.ai',),
 }

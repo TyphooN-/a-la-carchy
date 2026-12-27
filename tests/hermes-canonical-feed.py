@@ -461,11 +461,59 @@ console.log(JSON.stringify([recordedTotals.cloud.today.known, recordedTotals.loc
         for path in (self.canonical,self.state,self.history,self.usage):
             self.assertNotIn('PRIVATE_PARENT',path.read_text())
 
+    def test_schema34_upgrade_retains_identity_and_observed_history(self):
+        db = self.database()
+        self.assertEqual(self.cli().returncode, 0)
+        binding = self.binding()
+        # v34 marks handed-off chats in sessions.model_config, not this ledger.
+        db.execute('UPDATE schema_version SET version=34')
+        db.execute('ALTER TABLE sessions ADD COLUMN model_config TEXT')
+        db.execute('UPDATE sessions SET model_config=?', (json.dumps({'_chat_adopted':True}),))
+        db.execute('UPDATE session_model_usage SET input_tokens=input_tokens+11, output_tokens=output_tokens+2')
+        db.commit()
+        source = self.dbpath.read_bytes()
+        child = self.cli(self.options('2024-03-04T10:10:00Z'))
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertEqual(self.binding(), binding)
+        self.assertEqual(self.observed(), 13)
+        self.assertEqual(json.loads(self.usage.read_text())['sources'][0]['windows']['history'], 168)
+        self.assertEqual(self.dbpath.read_bytes(), source, 'feed must not migrate or modify source')
+
+    def test_schema35_delegate_parent_rebind_preserves_usage_and_association(self):
+        db = self.database(wal=True)
+        db.execute('UPDATE schema_version SET version=34')
+        db.execute('ALTER TABLE sessions ADD COLUMN model_config TEXT')
+        db.execute('UPDATE sessions SET model_config=?', (json.dumps({'_delegate_from':'PRIVATE_OLD_PARENT'}),))
+        db.commit()
+        first = self.cli()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        binding = self.binding()
+        # v35 changes a delegate parent in sessions, not the usage ledger.
+        ledger_before = db.execute('SELECT * FROM session_model_usage').fetchall()
+        db.execute('UPDATE sessions SET model_config=json_set(model_config, ?, ?)',
+                   ('$._delegate_from','PRIVATE_NEW_PARENT'))
+        db.execute('UPDATE schema_version SET version=35')
+        db.commit()
+        self.assertEqual(db.execute('SELECT * FROM session_model_usage').fetchall(), ledger_before)
+        db.execute('UPDATE session_model_usage SET input_tokens=input_tokens+11, output_tokens=output_tokens+2')
+        db.commit()
+        members = (self.dbpath, self.dbpath.with_name(self.dbpath.name+'-wal'))
+        source = [p.read_bytes() for p in members]
+        child = self.cli(self.options('2024-03-04T10:10:00Z'))
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertEqual(self.binding(), binding)
+        self.assertEqual(self.observed(), 13)
+        self.assertEqual(json.loads(self.usage.read_text())['sources'][0]['windows']['history'], 168)
+        self.assertEqual([p.read_bytes() for p in members], source)
+        for path in (self.canonical,self.state,self.history,self.usage):
+            self.assertNotIn('PRIVATE_NEW_PARENT',path.read_text())
+            self.assertNotIn('PRIVATE_OLD_PARENT',path.read_text())
+
     def test_unrecognized_or_ambiguous_schema_versions_preserve_last_good(self):
         db = self.database()
         self.assertEqual(self.cli().returncode, 0)
         before = self.files()
-        for versions in ([], [30], [34], [31, 32], [32, 32], [31, 33], [33, 33]):
+        for versions in ([], [30], [36], [31, 32], [32, 32], [31, 33], [33, 33], [34, 35], [35, 35]):
             with self.subTest(versions=versions):
                 db.execute('DELETE FROM schema_version')
                 db.executemany('INSERT INTO schema_version VALUES (?)', ((v,) for v in versions))
@@ -494,6 +542,20 @@ console.log(JSON.stringify([recordedTotals.cloud.today.known, recordedTotals.loc
         self.assertEqual(self.cli().returncode, 0)
         before = self.files()
         db.execute('UPDATE schema_version SET version=33')
+        db.execute('ALTER TABLE session_model_usage ADD COLUMN unsupported TEXT')
+        db.commit()
+        source = self.dbpath.read_bytes()
+        child = self.cli(self.options('2024-03-04T10:10:00Z'))
+        self.assertEqual(child.returncode, 2)
+        self.assertIn('E_SCHEMA',child.stderr)
+        self.assertEqual(self.files(), before)
+        self.assertEqual(self.dbpath.read_bytes(), source)
+
+    def test_schema35_shape_drift_preserves_last_good(self):
+        db = self.database()
+        self.assertEqual(self.cli().returncode, 0)
+        before = self.files()
+        db.execute('UPDATE schema_version SET version=35')
         db.execute('ALTER TABLE session_model_usage ADD COLUMN unsupported TEXT')
         db.commit()
         source = self.dbpath.read_bytes()
@@ -959,8 +1021,8 @@ raise SystemExit(f.main(sys.argv[2:]))
             db.execute('UPDATE session_model_usage SET input_tokens=input_tokens+11');db.commit()
             args.observed_at='2024-03-04T10:10:00Z'
             read=adapter.read_json
-            def replace_state(path):
-                result=read(path)
+            def replace_state(path, **kwargs):
+                result=read(path, **kwargs)
                 replacement=self.state.with_name('replacement')
                 replacement.write_bytes(before[self.state]);replacement.chmod(0o600)
                 os.replace(replacement,self.state)
@@ -977,10 +1039,10 @@ raise SystemExit(f.main(sys.argv[2:]))
             db.execute('UPDATE session_model_usage SET input_tokens=input_tokens+10');db.commit()
             args.observed_at='2024-03-04T10:10:00Z'
             read=adapter.read_json
-            def edit_then_read(path):
+            def edit_then_read(path, **kwargs):
                 data=json.loads(Path(path).read_text());data['rows'][0]['input_tokens']+=1000
                 Path(path).write_text(json.dumps(data))
-                return read(path)
+                return read(path, **kwargs)
             with patch.object(adapter,'read_json',side_effect=edit_then_read),self.assertRaises(ValueError):feed.run(args)
             self.assertEqual({p.name:p.read_bytes() for p in (self.state,self.history,self.usage)},before)
             self.assertEqual(json.loads(self.canonical.read_text())['rows'][0]['input_tokens'],1110)

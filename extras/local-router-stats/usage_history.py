@@ -326,7 +326,7 @@ def load_storage(state):
 def validate_state(state):
     """Strict, bounded persisted-state admission before any overwrite/projection."""
     fields = {'contract', 'schemaVersion', 'profile', 'timezone', 'startedAt', 'observedAt',
-              'snapshotDigest', 'columnDigest', 'generation', 'sources', 'buckets', 'events', 'coverage'}
+              'snapshotDigest', 'generation', 'sources', 'buckets', 'events', 'coverage'}
     # `retired` is absent from journals that never retired an identity, including
     # every journal written before retirement existed.
     for optional in ('transaction', 'retired', 'cloudSeries'):
@@ -392,27 +392,16 @@ def validate_state(state):
             raise ValueError('too many retained buckets')
         previous = ''
         for bucket in buckets:
-            exact_keys(bucket, ('key', 'columns'))
+            exact_keys(bucket, ('key', 'sources'))
             beginning, ending = bucket_bounds(bucket['key'], grain, zone)
             if not previous < bucket['key'] or beginning > end or ending <= start:
                 raise ValueError('duplicate or unordered buckets')
             previous = bucket['key']
-            values = bucket['columns']
-            if version == 2:
-                # Compact buckets store a list of [source_index, cell] pairs.
-                if not isinstance(values, list):
-                    raise ValueError('v2 bucket columns must be a list')
-            else:
-                if not isinstance(values, dict) or not values:
-                    raise ValueError('invalid v1 bucket columns')
-                if not set(values) <= set(sources):
-                    raise ValueError('unknown bucket sources')
+            values = bucket['sources']
+            if not isinstance(values, dict) or not values or not set(values) <= set(sources):
+                raise ValueError('unknown bucket sources')
             duration = int((ending - beginning).total_seconds())
-            if version == 2:
-                items = [(str(i), cell) for i, cell in enumerate(values)]
-            else:
-                items = values.items()
-            for identity, cell in items:
+            for identity, cell in values.items():
                 if version == 2:
                     if isinstance(cell, list) and len(cell) == 2:
                         if not 0 < count(cell[1]) <= count(cell[0]) <= duration:

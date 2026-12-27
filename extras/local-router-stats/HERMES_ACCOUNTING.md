@@ -356,16 +356,17 @@ history siblings; it never launches Hermes, reads credentials/config, bootstraps
 profile, runs migrations, or queries HTTP. The older collector `--input` option
 remains detached input; it is not reinterpreted as a live database.
 
-The supported maintained contracts are **schema versions 31, 32 and 33**, with the ordinary
+The supported maintained contracts are **schema versions 31 through 35**, with the ordinary
 18-column `session_model_usage` table, its declared types/nullability, and the
 six-column session/model/provider/base-url/mode/task primary key. This follows
 `hermes_state_common.py`'s ledger DDL, `hermes_state_usage.py`'s incremental writer
 and auxiliary-task writer, and `agent/usage_pricing.py`'s `CanonicalUsage` and
 `normalize_usage`. Schema drift, views/virtual tables and unsupported versions
 are refused, not migrated. Version 32 adds unrelated runtime/worker declarations;
-version 33 only re-tags delegate metadata in `sessions.model_config`. Neither
-changes the canonical usage ledger or counter semantics. The exact ledger shape
-is still mandatory, and future versions are not automatically admitted.
+versions 33, 34 and 35 only update delegate and handoff metadata in
+`sessions.model_config`. None of them changes the canonical usage ledger or
+counter semantics. The exact ledger shape is still mandatory, and future versions
+are not automatically admitted.
 The runtime/source qualification records the exact
 launcher, PM interpreter/dependency selection, source/import precedence and
 semantic-source hashes; source shape alone cannot prove unchanged semantics in
