@@ -547,6 +547,44 @@ refusal/rollback, systemd argument round trips, unchanged quota/Local assets, no
 systemctl calls and no enablement links. This is Python-boundary fixture proof,
 not an OS sandbox, live unit execution or independent acceptance.
 
+### Bound Cloud successor
+
+A second feed can start a new history without touching the first one.
+`canonical_feed.py --expected-cloud-series SERIES` accepts one source and one set
+of destinations: `SERIES` must equal the SHA-256 the feed derives from the source
+identity, profile, timezone and four output paths. Every product carries it as
+`cloudSeries`. A different source, destination or existing journal is refused with
+`E_CLOUD_SERIES`, and a reader that was not given the value refuses the files.
+
+Adding `--accounting-expected-cloud-series SERIES` to `--install-accounting-feed`
+renders `hermes-canonical-feed-successor.service` and `.timer`. The destinations
+must be `canonical.json`, `state.json`, `history.json` and `usage.json` under
+`$XDG_STATE_HOME/omarchy/hermes-token-accounting/successor/`. The units stay
+inactive, and a differing or unregistered pair is refused, not replaced.
+
+Once that feed has written its first baseline, switch the Local readers to it, or
+back again:
+
+```text
+manage.py --shell /explicit/shell.json --upgrade --cloud-successor SERIES STARTED_AT local
+manage.py --shell /explicit/shell.json --upgrade --cloud-legacy local
+```
+
+The first command checks the registered units and the committed baseline, binds the
+chart inputs, and rewrites the Local collector unit with `--cloud-epoch` and
+`--expected-cloud-series`. The collector then keeps Cloud days in a separate SQLite
+store in its state directory. The second returns the readers to the original files.
+Both histories are kept, and neither command calls systemctl. While a successor is
+selected, ordinary enable, disable, upgrade and tool installs are refused, except
+for removing the optional Grok tab.
+
+The installer does not render `--compact-history`. A successor unit with that flag
+added by hand is not recognized by `--cloud-successor` or `--check-enabled`.
+
+`tests/agents-bound-feed-delivery.py` covers the renderer and the bound source;
+`tests/agents-cloud-lifecycle.py` covers the switch, rollback and re-entry. Both
+need a private runner without network access.
+
 ## Verification scope
 
 `tests/hermes-accounting.py` exercises synthetic rows, a real-shaped offline

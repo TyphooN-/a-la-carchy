@@ -54,6 +54,11 @@ EXTRAS = Path(__file__).resolve().parents[1]
 ACCOUNTING_OPTIONS = {'source': 'source-db', 'profile': 'profile', 'timezone': 'timezone',
                       'canonical-output': 'canonical-output', 'state': 'history-state',
                       'history-output': 'history-output', 'output': 'output'}
+SUCCESSOR_FILES = {'canonical-output': 'canonical.json', 'state': 'state.json',
+                   'history-output': 'history.json', 'output': 'usage.json'}
+CLOUD_ROUTE_KEY = 'alaCarchyCloudRoute'
+CLOUD_UNIT_MARK = b'# A La Carchy: managed Cloud successor\n'
+CLOUD_CHANGE = 'explicit Cloud rollback or upgrade required; nothing changed'
 MAX_CONFIG = 1024 * 1024
 BLOCK_START = '# >>> a-la-carchy grok-usage (managed by A La Carchy)'
 BLOCK_END = '# <<< a-la-carchy grok-usage'
@@ -82,6 +87,7 @@ class Paths:
         home = Path(os.environ.get('HOME') or Path.home())
         state = Path(os.environ.get('XDG_STATE_HOME') or home/'.local/state')
         config = Path(os.environ.get('XDG_CONFIG_HOME') or home/'.config')
+        self.state_home = state
         share = home/'.local/share/a-la-carchy'
         self.source = args.source
         self.shell = args.shell
@@ -95,16 +101,22 @@ class Paths:
         self.accounting_collector = share/'local-router-stats/canonical_feed.py'
         self.accounting_unit = config/'systemd/user/hermes-canonical-feed.service'
         self.accounting_timer = self.accounting_unit.with_suffix('.timer')
+        self.successor_unit = self.accounting_unit.with_name('hermes-canonical-feed-successor.service')
+        self.successor_timer = self.successor_unit.with_suffix('.timer')
+        self.successor_output_dir = state/'omarchy/hermes-token-accounting/successor'
         self.accounting_config = {key: getattr(args, 'accounting_' + key.replace('-', '_'), None)
                                   for key in ACCOUNTING_OPTIONS}
         self.accounting_max_source_bytes = getattr(args, 'accounting_max_source_bytes', None)
+        self.accounting_expected_cloud_series = getattr(args, 'accounting_expected_cloud_series', None)
         self.bridge_home = getattr(args, 'hermes_home', None) or Path(os.environ.get('HERMES_HOME') or home/'.hermes')
         self.bridge_state = state/'omarchy/hermes-codex'
         self.bridge_usage = state/'omarchy/agents/usage'
         # The unit template runs %h/.local/share/a-la-carchy/..., so keep HOME-based.
         self.local_collector = share/'local-router-stats/collector.py'
         self.unit = config/'systemd/user'/UNIT
-        self.local_record = state/'omarchy/local-router/agents/local.json'
+        self.local_state = state/'omarchy/local-router'
+        self.local_record = self.local_state/'agents/local.json'
+        self.successor_rollup = self.local_record.parent/'successor/unified_daily.json'
         self.grok_collector = share/'grok-usage/collector.py'
         self.grok_state = state/'omarchy/grok-usage'
         self.grok_record = self.grok_state/'agents/grok.json'
@@ -234,7 +246,8 @@ def clone_info(target, registry=None):
             if recorded != actual:
                 return None
         source = meta.get('alaCarchySource')
-        return {'features': MARKS[meta['alaCarchy']], 'source': source if isinstance(source, str) else ''}
+        return {'features': MARKS[meta['alaCarchy']], 'source': source if isinstance(source, str) else '',
+                'cloud_route': clone_cloud_route(manifest)}
     except (OSError, ValueError, AttributeError, TypeError, Refused):
         return None
 
@@ -251,11 +264,14 @@ def clone_plan(paths):
         raise Refused('full checkout required: Local/Grok staging helpers missing; nothing staged') from None
     try:
         try:
-            return local, grok.render(paths.source, CLONE_ID), None
+            rendered, reason = grok.render(paths.source, CLONE_ID), None
         except grok.NativeGrok:
-            return local, local.render(paths.source, CLONE_ID), NATIVE_GROK
+            rendered, reason = local.render(paths.source, CLONE_ID), NATIVE_GROK
         except ValueError:
-            return local, local.render(paths.source, CLONE_ID), NO_GROK_LAYOUT
+            rendered, reason = local.render(paths.source, CLONE_ID), NO_GROK_LAYOUT
+        if CLOUD_ROUTE_KEY in rendered['manifest']['omarchy']:
+            raise ValueError('unexpected managed route marker in native source')
+        return local, rendered, reason
     except Exception:
         raise Refused('installed Agents source is unsupported or unreadable; nothing staged') from None
 
@@ -569,6 +585,66 @@ def remove_record(path):
         path.unlink()
 
 
+def clone_cloud_route(manifest):
+    meta = manifest['omarchy']
+    if CLOUD_ROUTE_KEY not in meta:
+        return None
+    route = meta[CLOUD_ROUTE_KEY]
+    if (not isinstance(route, dict) or set(route) != {'series', 'startedAt'}
+            or not isinstance(route['series'], str) or not re.fullmatch(r'[0-9a-f]{64}', route['series'])
+            or not isinstance(route['startedAt'], str)
+            or not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z', route['startedAt'])):
+        raise Refused('invalid managed Cloud route; preserved')
+    return route
+
+
+def unit_argument(value, *, expand_dollar=True):
+    text = str(value)
+    if not text or any(ord(c) < 32 or ord(c) == 127 for c in text):
+        raise Refused('invalid accounting unit argument')
+    text = text.replace('%', '%%')
+    return json.dumps(text.replace('$', '$$') if expand_dollar else text, ensure_ascii=False)
+
+
+def local_unit_bytes(paths, route=None):
+    template = checkout_bytes('local-router-stats/local-router-stats.service')
+    if route is None:
+        return template
+    old = b'\nExecStart=/usr/bin/python3 %h/.local/share/a-la-carchy/local-router-stats/collector.py --run --publish\n'
+    if template.count(old) != 1 or template.count(b'\nExecStart=') != 1:
+        raise Refused('unexpected Local collector template; preserved')
+    history = paths.successor_output_dir/SUCCESSOR_FILES['history-output']
+    for path in (paths.local_collector, paths.local_state, paths.local_record, history, paths.successor_rollup):
+        if not path.is_absolute() or os.path.abspath(path) != str(path):
+            raise Refused('managed Cloud paths must be absolute and normalized')
+    args = ['/usr/bin/python3', '-I', '-B', paths.local_collector, '--run', '--state-dir', paths.local_state,
+            '--output', paths.local_record, '--hermes-history', history, '--rollup-output', paths.successor_rollup,
+            '--cloud-epoch', route['startedAt'], '--expected-cloud-series', route['series']]
+    command = ' '.join(unit_argument(arg) for arg in args).encode()
+    # Optional collector sources follow XDG_STATE_HOME too. Environment=
+    # expands specifiers but, unlike ExecStart, does not expand dollars.
+    env = unit_argument('XDG_STATE_HOME=' + str(paths.state_home), expand_dollar=False).encode()
+    return CLOUD_UNIT_MARK + template.replace(old, b'\nEnvironment=' + env + b'\nExecStart=' + command + b'\n')
+
+
+def guard_ordinary_cloud_change(paths):
+    # Do not silently repair a partially written opt-in, or rebind it to legacy.
+    helper = load('alc_cloud_guard', EXTRAS/'agents-clone/upgrade.py')
+    try:
+        local = helper.optional_file(paths.unit)
+        if local is not None and CLOUD_UNIT_MARK in local[0]:
+            raise Refused(CLOUD_CHANGE)
+        if paths.clone.exists() or paths.clone.is_symlink():
+            saved = helper.optional_file(paths.clone/'manifest.json')
+            if saved is not None:
+                manifest = json.loads(saved[0])
+                meta = manifest.get('omarchy') if isinstance(manifest, dict) else None
+                if isinstance(meta, dict) and CLOUD_ROUTE_KEY in meta:
+                    raise Refused(CLOUD_CHANGE)
+    except helper.manage.Refused as exc:
+        raise Refused(str(exc)) from None
+
+
 def publish_initial(paths, feature):
     record = paths.local_record if feature == 'local' else paths.grok_record
     if record.exists() or record.is_symlink():
@@ -584,12 +660,21 @@ def publish_initial(paths, feature):
         raise Refused('could not publish the initial panel record')
 
 
-def feature_installed(paths, feature):
+def feature_installed(paths, feature, route=None):
     try:
         if feature == 'local':
             files = [(paths.local_collector, checkout_bytes('local-router-stats/collector.py')),
-                     (paths.unit, checkout_bytes('local-router-stats/local-router-stats.service'))]
+                     (paths.unit, local_unit_bytes(paths, route))]
             record = paths.local_record
+            if route is not None:
+                helper = load('alc_cloud_installed', EXTRAS/'agents-clone/upgrade.py')
+                try:
+                    registry = Registry(paths.registry)
+                    helper.successor_feed_witness(paths, registry, route['series'])
+                    if any(not registry.owns(p, data) for p, data in files):
+                        return False
+                except helper.manage.Refused:
+                    return False
         else:
             files = [(paths.grok_collector, checkout_bytes('grok-usage/collector.py'))]
             record = paths.grok_record
@@ -632,11 +717,12 @@ def check(paths, feature, enabled):
     listed = entry is not None and feature in entry[ENTRY_KEY]['features']
     if enabled:
         info = clone_info(paths.clone, Registry(paths.registry)) if listed else None
-        return info is not None and feature in info['features'] and feature_installed(paths, feature)
+        return info is not None and feature in info['features'] and feature_installed(paths, feature, info['cloud_route'])
     return not listed and feature_absent(paths, feature)
 
 
 def enable(paths, feature):
+    guard_ordinary_cloud_change(paths)
     before, config = read_config(paths.shell)
     entry = managed_entry(config)
     others = custom_clones(config, paths.plugins)
@@ -666,7 +752,7 @@ def enable(paths, feature):
     registry = Registry(paths.registry)
     if feature == 'local':
         collector = checkout_bytes('local-router-stats/collector.py')
-        unit = checkout_bytes('local-router-stats/local-router-stats.service')
+        unit = local_unit_bytes(paths)
         for path, data in ((paths.local_collector, collector), (paths.unit, unit)):
             if regular_or_absent(path) and path.read_bytes() != data and not registry.owns(path, path.read_bytes()):
                 raise Refused(f'existing {path.name} differs from the managed copy; preserved')
@@ -731,8 +817,19 @@ def disable(paths, feature):
     before, config = read_config(paths.shell)
     entry = managed_entry(config)
     registry = Registry(paths.registry)
+    both = feature == 'grok' and entry is not None and set(entry[ENTRY_KEY]['features']) == set(FEATURES)
+    info = clone_info(paths.clone, registry) if both else None
+    route = info['cloud_route'] if info is not None else None
+    if route is None:
+        guard_ordinary_cloud_change(paths)
+    else:
+        # Grok-only removal keeps the enabled Local route. It also permits a
+        # rollback after native Grok supersedes the old optional custom tab.
+        unit = local_unit_bytes(paths, route)
+        if not registry.owns(paths.unit, unit) or not regular_or_absent(paths.unit) or paths.unit.read_bytes() != unit:
+            raise Refused('managed Local unit does not match the clone route; preserved')
     if feature == 'local':
-        unit = checkout_bytes('local-router-stats/local-router-stats.service')
+        unit = local_unit_bytes(paths)
         if regular_or_absent(paths.unit):
             current = paths.unit.read_bytes()
             if current != unit and not registry.owns(paths.unit, current):
@@ -803,6 +900,17 @@ def accounting_units(paths):
         arguments.extend(('--' + option, value))
     if len(path_values) != len(set(path_values)):
         raise Refused('accounting source and destinations must differ')
+    series = paths.accounting_expected_cloud_series
+    successor = paths.successor_output_dir
+    if series is not None:
+        try:
+            history.source_id(series)
+        except ValueError:
+            raise Refused('invalid accounting Cloud series binding') from None
+        if any(values[key] != str(successor/name) for key, name in SUCCESSOR_FILES.items()):
+            raise Refused('Cloud series requires the four successor destinations')
+    elif any(Path(values[key]).is_relative_to(successor) for key in SUCCESSOR_FILES):
+        raise Refused('successor destinations require a Cloud series binding')
     max_source_bytes = getattr(paths, 'accounting_max_source_bytes', None)
     if max_source_bytes is not None:
         try:
@@ -810,39 +918,46 @@ def accounting_units(paths):
         except (argparse.ArgumentTypeError, TypeError, ValueError):
             raise Refused('invalid accounting source byte ceiling') from None
         arguments.extend(('--max-source-bytes', max_source_bytes))
-    def argument(value):
-        text = str(value)
-        if not text or any(ord(c) < 32 or ord(c) == 127 for c in text):
-            raise Refused('invalid accounting unit argument')
-        return json.dumps(text.replace('%', '%%').replace('$', '$$'), ensure_ascii=False)
-    command = ' '.join(argument(value) for value in arguments)
+    if series is not None:
+        arguments.extend(('--expected-cloud-series', series))
+    command = ' '.join(unit_argument(value) for value in arguments)
     template = checkout_bytes('local-router-stats/canonical-feed.service.in')
     if template.count(b'@EXEC_START@') != 1:
         raise Refused('invalid accounting unit template')
-    return [(paths.accounting_unit, template.replace(b'@EXEC_START@', command.encode())),
-            (paths.accounting_timer, checkout_bytes('local-router-stats/canonical-feed.timer'))]
+    service = template.replace(b'@EXEC_START@', command.encode())
+    timer = checkout_bytes('local-router-stats/canonical-feed.timer')
+    if series is None:
+        return [(paths.accounting_unit, service), (paths.accounting_timer, timer)]
+    target = b'\nUnit=hermes-canonical-feed.service\n'
+    if timer.count(target) != 1:
+        raise Refused('invalid accounting timer template')
+    return [(paths.successor_unit, service),
+            (paths.successor_timer, timer.replace(target, b'\nUnit=hermes-canonical-feed-successor.service\n'))]
 
 
 def install_tools(paths, bridge=False, accounting=False):
+    guard_ordinary_cloud_change(paths)
     helper = load('alc_agents_install', EXTRAS/'agents-clone/upgrade.py')
     replacements = [(paths.tools/name, checkout_bytes(name)) for name in TOOL_FILES]
     if bridge: replacements += bridge_units(paths)
-    if accounting: replacements += accounting_units(paths)
+    units = accounting_units(paths) if accounting else []
+    replacements += units
+    protected = tuple(p for p, _ in units) if paths.accounting_expected_cloud_series is not None else ()
     try:
-        result = helper.install_files(paths, replacements)
+        result = helper.install_files(paths, replacements, protected=protected)
     except helper.manage.Refused as exc:
         raise Refused(str(exc)) from None
     say('Managed Agents tools installed; no collection, layout or activation changes.')
     if result['backup']: say('Private backup: ' + result['backup'])
 
 
-def upgrade(paths, preimage_path=None):
+def upgrade(paths, preimage_path=None, *, cloud_route=None, legacy_cloud=False):
     helper = load('alc_agents_upgrade', EXTRAS/'agents-clone/upgrade.py')
     try:
         expected = None
         if preimage_path is not None:
             expected = json.loads(helper.read_file(preimage_path)[0])
-        result = helper.upgrade(paths, expected)
+        result = helper.upgrade(paths, expected, cloud_route=cloud_route, legacy_cloud=legacy_cloud)
     except helper.manage.Refused as exc:
         raise Refused(str(exc)) from None
     say('Upgraded ' + CLONE_ID + '; private backup: ' + result['backup'])
@@ -859,6 +974,8 @@ def main():
         parser.add_argument('--accounting-' + option, help='Dormant accounting feed only: explicit ' + option)
     parser.add_argument('--accounting-max-source-bytes',
                         help='Dormant accounting feed only: explicit main-file byte ceiling; feed defaults and hard limits apply')
+    parser.add_argument('--accounting-expected-cloud-series',
+                        help='Dormant successor feed only: preapproved source/destination association (lowercase SHA-256)')
     modes = parser.add_mutually_exclusive_group(required=True)
     for mode in ('enable', 'disable', 'upgrade', 'install-tools', 'install-bridge', 'install-accounting-feed', 'check-enabled', 'check-disabled', 'providers'):
         modes.add_argument('--' + mode, action='store_const', dest='mode', const=mode)
@@ -866,6 +983,11 @@ def main():
                        help='Native collector settings only; requires --expected-shell from --providers')
     parser.add_argument('--expected-shell', help='Exact displayed provider settings binding; no force overwrite')
     parser.add_argument('--preimage', type=Path, help='Upgrade only: exact caller-authorized task preimage JSON; no force override')
+    cloud = parser.add_mutually_exclusive_group()
+    cloud.add_argument('--cloud-successor', nargs=2, metavar=('SERIES', 'STARTED_AT'),
+                       help='Upgrade Local: select the managed successor from its observed baseline')
+    cloud.add_argument('--cloud-legacy', action='store_true',
+                       help='Upgrade Local: return readers to the archived route; retain both histories')
     parser.add_argument('feature', choices=FEATURES, nargs='?')
     args = parser.parse_args()
     if args.set_provider is not None: args.mode = 'set-provider'
@@ -876,9 +998,12 @@ def main():
     if (args.expected_shell is not None) != (args.mode == 'set-provider'):
         parser.error('--set-provider requires --expected-shell, which is not used by other operations')
     if args.preimage is not None and args.mode != 'upgrade': parser.error('--preimage requires --upgrade')
+    selection = args.cloud_successor is not None or args.cloud_legacy
+    if selection and (args.mode != 'upgrade' or args.feature != 'local' or args.preimage is not None):
+        parser.error('Cloud reader selection requires --upgrade local without --preimage')
     if args.mode != 'install-accounting-feed' and (
             any(getattr(args, 'accounting_' + k.replace('-', '_')) is not None for k in ACCOUNTING_OPTIONS)
-            or args.accounting_max_source_bytes is not None):
+            or args.accounting_max_source_bytes is not None or args.accounting_expected_cloud_series is not None):
         parser.error('accounting options require --install-accounting-feed')
     paths = Paths(args)
     if args.mode.startswith('check-'):
@@ -891,7 +1016,9 @@ def main():
             helper = load('alc_agents_providers', EXTRAS/'agents-clone/providers.py')
             result = helper.control(paths, sys.modules[__name__], args.set_provider, args.expected_shell)
             print(json.dumps(result, sort_keys=True))
-        elif args.mode == 'upgrade': upgrade(paths, args.preimage)
+        elif args.mode == 'upgrade':
+            route = dict(zip(('series', 'startedAt'), args.cloud_successor)) if args.cloud_successor else None
+            upgrade(paths, args.preimage, cloud_route=route, legacy_cloud=args.cloud_legacy)
         elif args.mode in ('install-tools', 'install-bridge', 'install-accounting-feed'):
             install_tools(paths, args.mode == 'install-bridge', args.mode == 'install-accounting-feed')
         else: (enable if args.mode == 'enable' else disable)(paths, args.feature)

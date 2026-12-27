@@ -5,6 +5,7 @@ No activation, collection, service calls, shell-layout writes or credential
 reads. A caller-authorized exact preimage can preserve known task edits, never
 an unrestricted force flag. Backups survive success and rollback.
 """
+from copy import copy
 import fcntl
 import importlib.util
 import json
@@ -85,14 +86,22 @@ def optional_file(path):
         return None
 
 
-def install_files(paths, replacements):
+def install_files(paths, replacements, *, protected=()):
     """Guarded tool/unit bootstrap; no clone, layout, auth or service changes."""
     safe_path(paths.registry)
     before_registry = optional_file(paths.registry)
     registry = manage.Registry(paths.registry)
+    expected = dict(replacements)
+    retained = set()
+    if protected:
+        members = {p: optional_file(p) for p in protected}
+        if any(v is not None or str(p) in registry.files for p, v in members.items()):
+            if any(v is None or v[0] != expected[p] or not registry.owns(p, v[0]) for p, v in members.items()):
+                raise manage.Refused('existing protected unit differs or is unregistered; preserved')
+            retained = set(members)
     old = {}
     for path, data in replacements:
-        current = optional_file(path)
+        current = members[path] if path in retained else optional_file(path)
         if current is not None and current[0] != data and not registry.owns(path, current[0]):
             raise manage.Refused('modified or unregistered installed tool/unit; preserved')
         old[path] = current
@@ -123,9 +132,12 @@ def install_files(paths, replacements):
         def guard():
             if optional_file(paths.registry) != before_registry:
                 raise manage.Refused('registry changed during tool installation')
+            if any(optional_file(p) != old[p] for p in retained):
+                raise manage.Refused('protected unit changed during tool installation')
         try:
             guard()
             for p, data in replacements:
+                if p in retained: continue
                 guard()
                 if optional_file(p) != old[p]: raise manage.Refused('tool/unit changed during installation')
                 manage.atomic_write(p, data, 0o644 if old[p] is None else old[p][1])
@@ -137,7 +149,9 @@ def install_files(paths, replacements):
                 if installed is None or installed[0] != data: raise manage.Refused('installed tool changed concurrently')
             registry_after = (json.dumps({'version': 1, 'files': registry.files}, indent=2, sort_keys=True)+'\n').encode()
             manage.atomic_write(paths.registry, registry_after, 0o600 if before_registry is None else before_registry[1])
-            if read_file(paths.registry)[0] != registry_after: raise manage.Refused('installed registry changed concurrently')
+            if (read_file(paths.registry)[0] != registry_after
+                    or any(optional_file(p) != old[p] for p in retained)):
+                raise manage.Refused('installed registry or protected unit changed concurrently')
             return {'backup': str(backup), 'changed': True}
         except (OSError, ValueError, manage.Refused):
             recovery = False
@@ -160,7 +174,87 @@ def install_files(paths, replacements):
                                  + 'private backup retained at ' + str(backup)) from None
 
 
-def upgrade(paths, preimage=None, *, unused=False, plan=None, registry=None):
+def successor_feed_witness(paths, registry, series):
+    """Read back only the registered fragment pair and its managed tool closure."""
+    try:
+        units = (paths.successor_unit, paths.successor_timer)
+        for unit in (*units, paths.unit):
+            override = unit.with_name(unit.name + '.d')
+            if os.path.lexists(override):
+                raise ValueError('unit drop-in requires separate qualification')
+        files = {p: read_file(p) for p in units}
+        if any(not registry.owns(p, raw) for p, (raw, _) in files.items()):
+            raise ValueError('unit ownership differs')
+        leaves = ('canonical_feed.py', 'hermes_accounting.py', 'usage_history.py', 'collector.py',
+                  'stage_plugin.py', 'history_consumer.js', 'calendar_clock.py', 'native_navigation.py')
+        for name in (*(f'local-router-stats/{leaf}' for leaf in leaves), 'grok-usage/stage_plugin.py'):
+            p = paths.tools/name
+            read = read_file(p)
+            if read[0] != manage.checkout_bytes(name) or not registry.owns(p, read[0]):
+                raise ValueError('installed route dependency differs')
+            files[p] = read
+        # Decode only our renderer's quoted words, then render and compare the
+        # complete two fragments. No shell evaluation or general unit parsing.
+        command, = (row.removeprefix('ExecStart=') for row in files[paths.successor_unit][0].decode().splitlines()
+                    if row.startswith('ExecStart='))
+        args, decoder = [], json.JSONDecoder()
+        while command:
+            word, end = decoder.raw_decode(command)
+            if not isinstance(word, str): raise ValueError
+            args.append(word.replace('%%', '%').replace('$$', '$'))
+            command = command[end:].lstrip(' ')
+        if len(args) % 2 or args[-2:] != ['--expected-cloud-series', series]:
+            raise ValueError('unit series differs')
+        flags = dict(zip(args[4::2], args[5::2], strict=True))
+        rendering = copy(paths)
+        rendering.accounting_config = {k: flags.pop('--'+v) for k, v in manage.ACCOUNTING_OPTIONS.items()}
+        rendering.accounting_max_source_bytes = flags.pop('--max-source-bytes', None)
+        rendering.accounting_expected_cloud_series = flags.pop('--expected-cloud-series')
+        if flags or dict(manage.accounting_units(rendering)) != {p: files[p][0] for p in units}:
+            raise ValueError('unit route differs')
+        return (files, rendering.accounting_config)
+    except (OSError, ValueError, KeyError, manage.Refused):
+        raise manage.Refused('managed successor feed does not match; preserved') from None
+
+
+def successor_baseline(paths, config, route):
+    """Read-only custody check of the canonical feed and its committed products."""
+    try:
+        feed = manage.load('alc_cloud_feed', paths.accounting_collector)
+        adapter = feed.adapter_module()
+        history = adapter.history_module()
+        files = {key: paths.successor_output_dir/name for key, name in manage.SUCCESSOR_FILES.items()}
+        fingerprints = {p: adapter.fingerprint(p) for p in files.values()}
+        if any(mark is None for mark in fingerprints.values()): raise ValueError
+        cloud_series, start = route['series'], route['startedAt']
+        canonical = files['canonical-output']
+        doc = json.loads(adapter.read_bytes(canonical), object_pairs_hook=adapter.unique_object)
+        state, mark = adapter.read_history_state(history, files['state'])
+        binding = feed.digest([config['profile'], config['timezone'], *(str(p) for p in files.values())])
+        if (mark != fingerprints[files['state']] or state['cloudSeries'] != cloud_series or state['startedAt'] != start
+                or state['profile'] != config['profile'] or state['timezone'] != config['timezone']
+                or doc['observedAt'] != state['observedAt'] or doc['configBinding'] != binding
+                or doc['sourceIdentity'] != {'scheme': feed.SOURCE_IDENTITY, 'digest': doc['sourceBinding']}
+                or feed.digest(['hermes-cloud-series/1', doc['sourceBinding'], binding]) != cloud_series):
+            raise ValueError('baseline association differs')
+        rows = adapter.read_json(canonical, cloud_series=cloud_series)
+        snap = adapter.canonical_snapshot(rows, config['profile'])
+        history.observe(state, snap, observed_at=state['observedAt'], timezone=state['timezone'], cloud_series=cloud_series)
+        products = adapter.export_records(history, state)
+        for kind, key in (('history', 'history-output'), ('accounting', 'output')):
+            path = files[key]
+            target = state['transaction']['targets'][kind]
+            expected = manage.digest(adapter.payload_bytes(products[kind]))
+            if target['path'] != str(path) or target['payload'] != expected or fingerprints[path]['sha256'] != expected:
+                raise ValueError('published baseline differs from the committed journal')
+        if any(adapter.fingerprint(p) != mark for p, mark in fingerprints.items()):
+            raise ValueError('baseline changed during readback')
+        return adapter.fingerprint, fingerprints
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, manage.Refused):
+        raise manage.Refused('managed successor baseline does not match; preserved') from None
+
+
+def upgrade(paths, preimage=None, *, unused=False, plan=None, registry=None, cloud_route=None, legacy_cloud=False):
     """Return backup path and new clone hashes after a verified local upgrade.
 
     Exact-byte checks and an advisory lock protect cooperating installers.
@@ -188,6 +282,17 @@ def upgrade(paths, preimage=None, *, unused=False, plan=None, registry=None):
     elif registry.path != paths.registry or registry.files != loaded_registry.files:
         raise manage.Refused('registry changed before clone replacement; preserved')
     old_clone = snapshot(paths.clone)
+    prior_cloud = manage.clone_cloud_route(json.loads(old_clone['manifest.json']))
+    selected = cloud_route is not None or legacy_cloud
+    if selected and (unused or preimage is not None or 'local' not in enabled_features
+                     or (legacy_cloud and (prior_cloud is None or cloud_route is not None))):
+        raise manage.Refused('Cloud reader selection requires an owned enabled Local clone; preserved')
+    if not selected:
+        if prior_cloud is not None:
+            raise manage.Refused(manage.CLOUD_CHANGE)
+        local_unit = optional_file(paths.unit)
+        if local_unit and manage.CLOUD_UNIT_MARK in local_unit[0]:
+            raise manage.Refused(manage.CLOUD_CHANGE)
     prefix = str(paths.clone) + '/'
     baseline = {n[len(prefix):]: h for n, h in registry.files.items() if n.startswith(prefix)}
     if preimage is not None:
@@ -209,15 +314,30 @@ def upgrade(paths, preimage=None, *, unused=False, plan=None, registry=None):
         verify_clone_baseline(old_clone, baseline)
         if manage.clone_info(paths.clone, registry) is None:
             raise manage.Refused('clone is edited or unmanaged; an exact authorized task preimage is required')
+    witness, publications = {}, {}
+    if selected:
+        if os.path.lexists(paths.unit.with_name(paths.unit.name + '.d')):
+            raise manage.Refused('Local unit drop-in requires separate qualification; preserved')
+        if read_file(paths.unit)[0] != manage.local_unit_bytes(paths, prior_cloud):
+            raise manage.Refused('managed Local unit does not match the clone route; preserved')
+        if cloud_route is not None:
+            manage.clone_cloud_route({'omarchy': {manage.CLOUD_ROUTE_KEY: cloud_route}})
+            if prior_cloud is not None and prior_cloud != cloud_route:
+                raise manage.Refused(manage.CLOUD_CHANGE)
+            witness, feed_config = successor_feed_witness(paths, registry, cloud_route['series'])
+            fingerprint, publications = successor_baseline(paths, feed_config, cloud_route)
     plan = plan if plan is not None else manage.clone_plan(paths)
     local, rendered, _ = plan
+    if cloud_route is not None:
+        rendered['Main.qml'] = local.bind_cloud_series(rendered['Main.qml'], cloud_route['series'])
+        rendered['manifest']['omarchy'][manage.CLOUD_ROUTE_KEY] = cloud_route
     supported = manage.MARKS[rendered['manifest']['omarchy']['alaCarchy']]
     if any(f not in supported for f in enabled_features):
         raise manage.Refused('upgrade would drop an enabled feature; disable that feature explicitly first')
     replacements = []
     if 'local' in enabled_features:
         replacements += [(paths.local_collector, manage.checkout_bytes('local-router-stats/collector.py')),
-                         (paths.unit, manage.checkout_bytes('local-router-stats/local-router-stats.service'))]
+                         (paths.unit, manage.local_unit_bytes(paths, cloud_route))]
     if 'grok' in enabled_features:
         replacements += [(paths.grok_collector, manage.checkout_bytes('grok-usage/collector.py'))]
     old_files = {}
@@ -270,7 +390,15 @@ def upgrade(paths, preimage=None, *, unused=False, plan=None, registry=None):
                     raise manage.Refused('shell/registry changed during upgrade; preserved')
                 if manage.current_source(paths) != rendered['manifest']['omarchy']['alaCarchySource']:
                     raise manage.Refused('native source changed during upgrade; preserved')
+            def guard_route():
+                if (any(read_file(p) != read for p, read in witness.items())
+                        or any(fingerprint(p) != mark for p, mark in publications.items())):
+                    raise manage.Refused('managed Cloud route changed during upgrade; preserved')
+                override_units = (paths.unit, paths.successor_unit, paths.successor_timer) if cloud_route else (paths.unit,)
+                if selected and any(os.path.lexists(p.with_name(p.name + '.d')) for p in override_units):
+                    raise manage.Refused('Cloud unit drop-in appeared during upgrade; preserved')
             guard()
+            guard_route()
             if snapshot(paths.clone) != old_clone: raise manage.Refused('clone changed during upgrade; preserved')
             for p, data in replacements:
                 guard()
@@ -299,6 +427,7 @@ def upgrade(paths, preimage=None, *, unused=False, plan=None, registry=None):
                     or snapshot(paths.clone) != new_clone
                     or any(read_file(p)[0] != data for p, data in replacements)):
                 raise manage.Refused('upgrade changed concurrently; inspect the private backup')
+            guard_route()
             return {'backup': str(backup), 'clone': hashes(new_clone)}
         except (OSError, ValueError, manage.Refused):
             recovery = False

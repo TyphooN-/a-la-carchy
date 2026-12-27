@@ -115,6 +115,11 @@ the option preserves the default 1 GiB ceiling and original unit bytes. This
 does not increase sidecar, row, time or memory limits, discover/read a database,
 or activate any service/timer.
 
+`--accounting-expected-cloud-series` renders a separate, inactive successor feed.
+`--upgrade --cloud-successor SERIES STARTED_AT local` switches the Local readers to
+it and `--upgrade --cloud-legacy local` switches them back; see
+[Bound Cloud successor](../local-router-stats/HERMES_ACCOUNTING.md#bound-cloud-successor).
+
 ## Hermes scanner publication: explicit and inactive
 
 ```sh
