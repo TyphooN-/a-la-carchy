@@ -392,7 +392,7 @@ def validate_state(state):
             raise ValueError('too many retained buckets')
         previous = ''
         for bucket in buckets:
-            exact_keys(bucket, ('key', 'sources'))
+            exact_keys(bucket, ('key', 'columns'))
             beginning, ending = bucket_bounds(bucket['key'], grain, zone)
             if not previous < bucket['key'] or beginning > end or ending <= start:
                 raise ValueError('duplicate or unordered buckets')

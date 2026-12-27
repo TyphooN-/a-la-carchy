@@ -397,7 +397,7 @@ def validate_state(state):
             if not previous < bucket['key'] or beginning > end or ending <= start:
                 raise ValueError('duplicate or unordered buckets')
             previous = bucket['key']
-            values = bucket['sources']
+            values = bucket['columns']
             if not isinstance(values, dict) or not values or not set(values) <= set(sources):
                 raise ValueError('unknown bucket sources')
             duration = int((ending - beginning).total_seconds())
