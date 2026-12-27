@@ -398,7 +398,9 @@ def validate_state(state):
                 raise ValueError('duplicate or unordered buckets')
             previous = bucket['key']
             values = bucket['columns']
-            if not isinstance(values, dict) or not values or not set(values) <= set(sources):
+            if not isinstance(values, dict) or not values:
+                raise ValueError('empty bucket columns')
+            if version == 1 and not set(values) <= set(sources):
                 raise ValueError('unknown bucket sources')
             duration = int((ending - beginning).total_seconds())
             for identity, cell in values.items():
