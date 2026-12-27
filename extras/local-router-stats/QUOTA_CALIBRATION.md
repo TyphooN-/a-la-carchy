@@ -211,3 +211,57 @@ sanitized real input contracts/cadence/profile association, stage against the
 current native plugin, review/reversibly install the units, and obtain separately
 authorized activation/rendered acceptance. Never read auth or spend inference
 tokens to qualify this feature.
+
+## Opt-in shared pool (separate journal)
+
+Use `--profile default --shared-profile SECOND` only when these gateways draw on
+the same Codex pool. Repeat the supplemental flag for other known participants.
+Point `--canonical` at the **active** sanitized feed, not an old export. No
+profile discovery, outbound request, authentication, or routing change is made.
+`--render-service` includes the chosen profiles. Use a new owned state and an
+absent output. Never reset a previous journal or take over an unrelated file.
+An existing panel output requires a separately approved, backed-up cutover.
+Without the new flag, the original path and state semantics still apply.
+
+The v4 learner binds the paths, explicit profiles, supplemental-store pins,
+source/config and any cloud series. It counts only selected, de-duplicated Codex
+rows. Six counters per source detect resets before totals are summed; reasoning
+is part of output, not an additional token bucket. Never turn imported lifetime
+counters into recent tokens. A source change discards that interval, withholds
+numbers and preserves only closed samples if no pending tokens were lost. A
+reset, long gap, changed tier, pool or quota window invalidates learning. A
+fixed two-second expiry tolerance handles rounded reset timestamps without
+drifting the reference forward. The export still joins the exact current reset.
+Check continuing sources for resets even during arrivals or departures. A flat
+quota reading cannot close a short segment merely because enough time has
+passed. Carry its tokens once, until an actual new tick, or discard on a gap.
+
+A scan can publish less often than the timer. The identical verified quota batch
+can be seen again for up to 360 seconds; this does not add a sample or renew the
+published timestamps. An unchanged empty inventory has no quota clock; it also
+leaves the original anchor and expiry untouched. The private anchor pins the full publication manifest
+hash, not just the weekly fields. A five-hour reset between polls permits
+only checking the already committed export for the identical batch. Neither
+an expired weekly window nor a new expired scan qualifies. A changed batch
+must be aligned, newer on every clock and strictly under 120 seconds old.
+Use `--recover` for an interrupted export once the observation has expired.
+The panel's 120-second validity checks remain unchanged. Between publications
+it may therefore fall back to “calibrating”, even with a working timer.
+
+For exactly two logins, fit a separate rate for each using one pooled token
+delta per interval: `tokens = points_A * rate_A + points_B * rate_B`. This is
+correlation, not account-level measurement or a guaranteed token entitlement.
+No equal-rate assumption is made. Completed segments are 300–7,200 seconds by
+both feed and quota clocks. A moving quota must advance 1–25 points. Retain at
+most 24 intervals within 24 hours. Each login must move in at least three
+intervals covering at least 30 minutes on both the feed and its own quota
+clock. Report the shorter of those two totals for the moving intervals.
+Reject near-collinear movements (normalized Gram
+determinant at most 0.12), a residual above 20% of the observation, a fit that
+loses identifiability or moves a rate by over 25% on leaving out one segment,
+and nonpositive, excessive or more than twofold conditional rates. The range is
+the min/max residual token delta after subtracting the other login's fitted
+contribution, divided by this login's movement. It is not a confidence interval.
+Inseparable usage, inconsistent rates and unsupported rosters show no number.
+Workload changes, cached tokens, integer quota rounding and non-Hermes usage
+can defeat this model. Only allowlisted reason labels are rendered.

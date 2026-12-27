@@ -971,6 +971,7 @@ CALIBRATION_MAIN = '''  // Local-only estimate publication. Never an Agent, ledg
         || found.resetsAt !== resetSeconds) return null
     // Copy the explicit estimate envelope only, not file-supplied counter fields.
     return {status:found.status,sampleCount:found.sampleCount,estimate:found.estimate,
+            reason:typeof found.reason === "string" ? found.reason : "",
             observedAt:data.observedAt,quotaObservedAt:found.quotaObservedAt,
             validUntil:data.validUntil,resetsAt:found.resetsAt}
   }
@@ -994,7 +995,22 @@ CALIBRATION_PANEL_FUNCTIONS = '''  function quotaCalibrationText(p) {
         || typeof sample.sampleCount !== "number" || sample.sampleCount % 1 !== 0
         || sample.sampleCount < 0 || sample.sampleCount > 24) return fallback
     var suffix = " · " + sample.sampleCount + " samples"
-    if (sample.status !== "estimated") return fallback + (sample.status === "ambiguous" ? " · ambiguous" : "") + suffix
+    if (sample.status !== "estimated") {
+      // Never display file-supplied free text, even for a matched publication.
+      var detail = sample.status === "ambiguous" ? " · ambiguous" : ""
+      switch (sample.reason) {
+      case "inseparable": detail = " · cannot separate login usage"; break
+      case "inconsistent": detail = " · rates vary"; break
+      case "more-observations": detail = " · need 3 samples and 30 min per login"; break
+      case "counter-reset": detail = " · counter restarted"; break
+      case "sources-changed": detail = " · sessions changed"; break
+      case "window-changed": detail = " · quota period or logins changed"; break
+      case "roster": detail = " · expected two logins"; break
+      case "gap": detail = " · gap in observations"; break
+      case "resolution": detail = " · waiting for quota movement"; break
+      }
+      return fallback + detail + suffix
+    }
     var e = sample.estimate
     if (!e) return fallback
     var fields = [e.tokensPerQuotaPoint,e.usedWeeklyTokens,e.observedSeconds,e.observedFrom,e.observedTo]
