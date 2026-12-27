@@ -6,8 +6,9 @@ var grains = ['day', 'week', 'month', 'year'];
 var statuses = ['baseline', 'delta', 'measured_zero', 'reset', 'missing', 'reappeared', 'gap'];
 var providers = ['openai','openai-codex','anthropic','openrouter','google','gemini','groq',
                  'deepseek','nous','xai','mistral','cerebras','together','fireworks'];
-// Mirrors usage_history: 512 retained identities x 61 dense buckets, 16 MiB.
-var historyCellLimit = 31232, historyByteLimit = 16777216;
+// Mirrors usage_history: a dense cell per identity in each retained bucket.
+var historySourceLimit = 1024, historyByteLimit = 32 * 1024 * 1024;
+var historyCellLimit = historySourceLimit * (31 + 13 + 12 + 5);
 function requireHistory(ok) { if (!ok) throw new Error('invalid public history'); }
 function shape(value, names) {
     requireHistory(value !== null && typeof value === 'object' && !Array.isArray(value));
@@ -99,7 +100,7 @@ function validateHistory(data) {
     requireHistory(typeof data.timezone==='string' && data.timezone.length<=128 && /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/.test(data.timezone)
                    && ['localtime','posixrules'].indexOf(data.timezone)<0 && !/^(posix|right)\//.test(data.timezone));
     var start=instant(data.startedAt), end=instant(data.observedAt); requireHistory(start<=end); safe(data.generation);
-    requireHistory(Array.isArray(data.sources) && data.sources.length<=512);
+    requireHistory(Array.isArray(data.sources) && data.sources.length<=historySourceLimit);
     var sources=Object.create(null), retained=Object.create(null), summed=zeroCounts(), coverageEvents={};
     for (var st=0;st<statuses.length;st++) coverageEvents[statuses[st]]=0;
     var sumUnallocated={},sumPruned={},prunedEvents=0;
@@ -132,7 +133,7 @@ function validateHistory(data) {
         for (var b=0;b<buckets.length;b++) {
             var bucket=buckets[b];shape(bucket,['key','sources']);calendar(bucket.key,grain);
             requireHistory(bucket.key>previous);previous=bucket.key;
-            requireHistory(Array.isArray(bucket.sources) && bucket.sources.length>0 && bucket.sources.length<=512);
+            requireHistory(Array.isArray(bucket.sources) && bucket.sources.length>0 && bucket.sources.length<=historySourceLimit);
             var seen=Object.create(null),total=0;
             for (var c=0;c<bucket.sources.length;c++) {
                 var cell=bucket.sources[c];shape(cell,['id','counts','coveredSeconds','intervals']);
@@ -223,7 +224,7 @@ function parseHistory(content) {
 
 // Query only the validated public projection retained by parseHistory. User
 // controls never re-read files, infer dates, or add this view to pinned totals.
-// Work is bounded by 512 identities/31,232 retained cells; no O(1) claim.
+// Work is bounded by historySourceLimit and historyCellLimit; no O(1) claim.
 function selectHistory(report, options) {
     var out = {state:report ? report.state : 'unavailable', summaries:[], bars:[],
                sources:[], selectedSources:[], maximum:0, selectionEmpty:false,
@@ -244,7 +245,7 @@ function selectHistory(report, options) {
         var data = report.data, wanted = Object.create(null), all = options.sources == null;
         if (!all) {
             // Panel controls retain plain JS arrays (including explicit []).
-            requireHistory(Array.isArray(options.sources) && options.sources.length <= 512);
+            requireHistory(Array.isArray(options.sources) && options.sources.length <= historySourceLimit);
             for (var i = 0; i < options.sources.length; i++) {
                 requireHistory(typeof options.sources[i] === 'string'
                                && /^[a-f0-9]{64}$/.test(options.sources[i]) && !wanted[options.sources[i]]);
@@ -515,7 +516,7 @@ var cloudHistoryMaxAgeMs = 600000;
 
 // Clock-anchored aggregate API. The canonical parser remains authoritative;
 // this view never mutates history, manufactures request events or adds lifetime totals.
-// Work is bounded by the admitted 512-source history and 366 Local date rows.
+// Work is bounded by the admitted source inventory and 366 Local date rows.
 function selectDatedHistory(report, local, clock, options, nowMs) {
     var out = {state:'unavailable', grain:'day', metric:'total_tokens', mode:'combined',
         periods:{day:null,week:null,month:null,year:null}, summaries:[],bars:[],maximum:0,

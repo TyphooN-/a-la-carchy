@@ -49,6 +49,16 @@ class MetricsConsumer(unittest.TestCase):
                             'promptTokPerSec': None, 'generationTokPerSec': None,
                             'engineMetrics': c.engine_metrics(producer.METRICS, 'fixture:20:888', 100)}]}}
 
+    def test_empty_buckets_show_worker_averages_until_the_sample_expires(self):
+        record = self.synthetic_record()
+        row = record['localLive']['models'][0]
+        row['engineMetrics'] = c.engine_metrics(producer.EMPTY_BUCKETS, row['workerIdentity'], 100)
+        out = consumer.consumer(record, 100)
+        self.assertIn('1 processing (metrics)', out)
+        self.assertIn('prompt 400 tok/s · generation 10 tok/s', out)
+        self.assertIn('Engine averages · not current-task rates', out)
+        self.assertNotIn('tok/s', consumer.consumer(record, 130))
+
     def test_independent_expiry_missing_phases_and_measured_zero_activity(self):
         base = self.synthetic_record()
         for clock in (99, 130, 131):

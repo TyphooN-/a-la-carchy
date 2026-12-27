@@ -20,7 +20,7 @@ PREVIOUS_STATE_CONTRACT = 'hermes-quota-calibration-state/2'
 LEGACY_STATE_CONTRACT = 'hermes-quota-calibration-state/1'
 ATTRIBUTION = 'Quota-movement correlation only; Hermes counters have no credential identity. External use and workload changes can bias estimates.'
 MAX_ACCOUNTS = 256
-MAX_SOURCES = 512
+MAX_SOURCES = 1024
 MAX_SAMPLES = 24
 MAX_BYTES = 1024 * 1024
 FRESH_SECONDS = 120
@@ -166,7 +166,7 @@ def quota_snapshot(adapter, directory, now):
 
 
 def canonical_snapshot(adapter, path, profile, now):
-    record, _ = read_record(adapter, path, adapter.MAX_OUTPUT)
+    record, _ = read_record(adapter, path, adapter.MAX_INPUT)
     if (record.get('contract') != 'hermes-session-model-usage/1' or
             record.get('counterSemantics') != 'hermes-canonical/1' or record.get('feed') != 'hermes-canonical-feed/1'):
         raise ValueError('canonical feed association required')

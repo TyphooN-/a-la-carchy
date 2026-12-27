@@ -230,8 +230,8 @@ console.log(JSON.stringify({global:report.state,fresh:view([seed.fresh]),old:vie
     def test_exact_reader_byte_bound_preserves_valid_json_and_refuses_tail(self):
         with tempfile.TemporaryDirectory(prefix='hc-',dir=os.environ['TMPDIR']) as td:
             original=fixture(Path(td)).read_text()
-        # Pinned public reader contract: 512 identities, 61 buckets, 16 MiB.
-        cap=16*1024*1024
+        # Pinned public reader contract: 1,024 identities, 61 buckets, 32 MiB.
+        cap=32*1024*1024
         exact=original+' '*(cap-len(original.encode()))
         self.assertEqual(len(exact.encode()),cap)
         self.assertEqual(consume(exact)['state'],'observed')
@@ -242,15 +242,15 @@ console.log(JSON.stringify({global:report.state,fresh:view([seed.fresh]),old:vie
         with tempfile.TemporaryDirectory(prefix='hc-',dir=os.environ['TMPDIR']) as td:
             baseline=json.loads(fixture(Path(td),'baseline').read_text())
         base=baseline['sources'][0]
-        for number in (512,513):
+        for number in (512,513,1024,1025):
             data=deepcopy(baseline)
             data['sources']=[dict(deepcopy(base),id=format(i,'064x')) for i in range(number)]
             data['events']=[]
             for source in data['sources']: source['coverage']['prunedEvents']=1
             data['coverage']['events']['baseline']=number;data['coverage']['prunedEvents']=number
-            self.assertEqual(consume(json.dumps(data))['state'],'baseline' if number==512 else 'malformed')
+            self.assertEqual(consume(json.dumps(data))['state'],'baseline' if number<=1024 else 'malformed')
         print('CAPACITY_READER_PROOF='+json.dumps({'exact_bytes':cap,'accepted':'observed',
-            'beyond_bytes':cap+1,'accepted_source_count':512,'rejected_source_count':513,'tail_refused':True}))
+            'beyond_bytes':cap+1,'accepted_source_count':1024,'rejected_source_count':1025,'tail_refused':True}))
 
     def test_real_cli_baseline_then_later_to_consumer(self):
         with tempfile.TemporaryDirectory(prefix='hc-', dir=os.environ['TMPDIR']) as td:

@@ -48,12 +48,12 @@ CLOUD_DAY_SLACK = 600
 # A stopped canonical feed is distinct from a fresh measurement of zero.
 CLOUD_FEED_TTL = 600
 HISTORY_CONTRACT = 'hermes-observed-history/1'
-# usage_history.MAX_STATE_BYTES: the dense 512-identity x 61-bucket projection.
-HISTORY_LIMIT = 16 * 1024 * 1024
+# usage_history.MAX_STATE_BYTES: the dense 1,024-identity x 61-bucket projection.
+HISTORY_LIMIT = 32 * 1024 * 1024
 # Serialized ASCII JSON must fit history_consumer.parseRollup transport.
 PUBLICATION_LIMIT = 4 * 1024 * 1024
 HISTORY_DAY_BUCKETS = 31
-HISTORY_SOURCES = 512
+HISTORY_SOURCES = 1024
 # Cloud routes only. The Hermes adapter drops loopback/Local routes before it
 # publishes, which is what keeps Cloud + router samples free of double counting;
 # any other provider is refused here, not summed.
@@ -171,13 +171,25 @@ class LiveSampler:
         return result
 
 
-def engine_metrics(text, identity, now):
-    """Project already fetched gauges; never claim task-bound/instantaneous rates.
+def _metric_number(parts):
+    if (len(parts) != 2
+            or re.fullmatch(r'[+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?', parts[1]) is None):
+        return None
+    try:
+        number = Decimal(parts[1])
+    except InvalidOperation:
+        return None
+    if not number.is_finite() or not 0 <= number <= MAX_SAFE or (number > 0 and float(number) == 0):
+        return None
+    return number
 
-    The engine's phase gauges average recorded prompt batches/completed generation
-    work. They are not counter deltas divided by the polling interval. A zero
-    phase gauge has no throughput observation, whereas zero processing is valid.
-    Optional malformed gauges withhold this summary, not retained token history.
+
+def engine_metrics(text, identity, now):
+    """Prefer phase gauges, then same-scrape worker averages, never task rates.
+
+    Scraping can clear the gauge buckets while a request is still processing.
+    Only use recorded engine time as a denominator, never the polling interval.
+    Malformed gauges withhold this summary, not retained token history.
     """
     if (type(text) is not str or len(text) > LIMIT
             or type(identity) is not str or not 0 < len(identity) <= 256
@@ -188,34 +200,51 @@ def engine_metrics(text, identity, now):
     names = {'llamacpp:prompt_tokens_seconds': 'promptTokPerSec',
              'llamacpp:predicted_tokens_seconds': 'generationTokPerSec',
              'llamacpp:requests_processing': 'activeRequests'}
-    values = {}
+    durations = {'llamacpp:prompt_seconds_total': 'prompt',
+                 'llamacpp:tokens_predicted_seconds_total': 'generation'}
+    values, seconds = {}, {}
     for line in text.splitlines():
         parts = line.split()
-        if not parts or parts[0] not in names:
+        if not parts:
+            continue
+        if parts[0] in durations:
+            phase = durations[parts[0]]
+            # An ambiguous duration invalidates only this phase's fallback.
+            seconds[phase] = _metric_number(parts) if phase not in seconds else None
+            continue
+        if parts[0] not in names:
             continue
         key = names[parts[0]]
-        if (len(parts) != 2 or key in values
-                or re.fullmatch(r'[+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?', parts[1]) is None):
-            return None
-        try:
-            number = Decimal(parts[1])
-        except InvalidOperation:
-            return None
-        if not number.is_finite() or number < 0 or number > MAX_SAFE:
+        number = _metric_number(parts)
+        if key in values or number is None:
             return None
         if key == 'activeRequests':
             if number != number.to_integral_value() or number > MAX_SLOTS:
                 return None
             values[key] = int(number)
         else:
-            rate = float(number)
-            if number > 0 and rate == 0:
-                return None
-            values[key] = rate if rate > 0 else None
+            values[key] = float(number) if number else None
+
+    fallback = []
+    if any(duration and not values.get(phase + 'TokPerSec') for phase, duration in seconds.items()):
+        try:
+            prompt, generation = counters(text)
+        except ValueError:
+            return None
+        for phase, tokens in (('prompt', prompt), ('generation', generation)):
+            key = phase + 'TokPerSec'
+            duration = seconds.get(phase)
+            if values.get(key) or not duration or not 0 < tokens <= MAX_SAFE:
+                continue
+            rate = tokens / duration
+            if rate <= MAX_SAFE and round(float(rate), 2) > 0:
+                values[key] = float(rate)
+                fallback.append(phase)
     if not values:
         return None
+    scope = 'engine averages (worker totals: ' + ', '.join(fallback) + ')' if fallback else 'engine-reported averages'
     return {'contract': 'llamacpp-metrics-summary/1', 'workerIdentity': identity,
-            'observedAt': now, 'rateScope': 'engine-reported averages; not current-task rates',
+            'observedAt': now, 'rateScope': scope + '; not current-task rates',
             **{key: values.get(key) for key in names.values()}}
 
 

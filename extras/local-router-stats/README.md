@@ -177,9 +177,11 @@ the record; a legitimately absent or expired phase preserves the other valid
 phase. Compatibility status text never contains immortal `tok/s` values.
 
 Live slot admission is deliberately **fail-closed**. Without proven deployed
-engine/parser/sleep/identity semantics, `/slots` is not requested and the UI
-reports rates unavailable. Offline tests mock that admission and transport;
-they do not qualify a live worker, wake models, or authorize activation.
+engine/parser/sleep/identity semantics, `/slots` is not requested. When neither
+task rate is available, the panel can still show [engine averages](METRICS_SUMMARY.md)
+from `/metrics`. Empty speed gauges fall back to the same worker's cumulative
+tokens per processing second for each phase. Offline tests mock admission and
+transport; they do not qualify a live worker, wake models, or authorize activation.
 
 Focused proof: `tests/local-live.py`, `tests/local-live-consumer.py` and the
 maintained `tests/agents-qml.py` fixture with

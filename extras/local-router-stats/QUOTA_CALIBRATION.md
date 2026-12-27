@@ -168,8 +168,8 @@ refused, not silently overwritten. Preserve both files for review. For a genuine
 producer/source replacement, separately archive the state **and** output before
 starting a qualified new baseline. Never delete live state automatically.
 
-Bounds: 4 MiB canonical input; 128 KiB inventory and manifest each; 64 KiB per
-quota record; 256 inventory/principal entries; 512 canonical source identities;
+Bounds: 16 MiB canonical input; 128 KiB inventory and manifest each; 64 KiB per
+quota record; 256 inventory/principal entries; 1,024 canonical source identities;
 24 samples/principal; 1 MiB journal; 1 MiB export/parser budget; safe integer
 counters <= 2^53-1; token/point rate <= 1e9. CLI address space and wall clock are
 bounded by the maintained feed's process limits. The generated reader transports

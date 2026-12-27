@@ -208,12 +208,20 @@ class HistoryTests(unittest.TestCase):
         state = history.observe(None, baseline, observed_at='2024-01-01T10:00:00Z', timezone='UTC')
         state = history.observe(state, later, observed_at='2024-01-01T10:10:00Z', timezone='UTC')
         before = json.dumps(state, sort_keys=True)
+        # Even untouched cells must be detached from the prior journal.
+        advanced = history.observe(state, later, observed_at='2024-01-02T10:00:00Z', timezone='UTC')
+        cell = next(iter(advanced['buckets']['day'][0]['sources'].values()))
+        cell['counts']['total_tokens'] = 999
+        cell['intervals'] = 999
+        self.assertEqual(json.dumps(state, sort_keys=True), before)
         filtered = history.project_history(state, providers=['openai-codex'], grain='day')
         self.assertEqual(len(filtered['sources']), 1)
         self.assertEqual(filtered['coverage']['observed']['total_tokens'], 10)
         self.assertEqual(filtered['buckets']['day'][0]['sources'][0]['counts']['total_tokens'], 10)
         self.assertEqual(set(filtered['buckets']), {'day'})
         filtered['sources'][0]['counts']['input_tokens'] = 999
+        filtered['sources'][0]['coverage']['observed']['total_tokens'] = 999
+        filtered['buckets']['day'][0]['sources'][0]['counts']['total_tokens'] = 999
         filtered['buckets']['day'].clear()
         self.assertEqual(json.dumps(state, sort_keys=True), before)
         absent = history.project_history(state, providers=['groq'])
@@ -598,13 +606,24 @@ class HistoryTests(unittest.TestCase):
 
     def test_exact_journal_and_payload_byte_bounds_preserve_last_good(self):
         adapter, history = load('hermes_accounting'), load('usage_history')
-        self.assertEqual(adapter.MAX_OUTPUT,16*1024*1024)
+        self.assertEqual(adapter.MAX_OUTPUT,32*1024*1024)
         self.assertEqual(history.MAX_STATE_BYTES,adapter.MAX_OUTPUT)
         snapshot=adapter.canonical_snapshot([row(session_id=str(i)) for i in range(129)],'default')
         options=dict(state_path=self.state,history_output=self.history,output=self.output,
                      observed_at='2024-01-01T10:00:00Z',timezone='UTC')
         adapter.record_history(snapshot,**options)
         original=self.state.read_bytes()
+        # Only the transaction pushes this otherwise valid observation over budget.
+        from unittest.mock import patch
+        later = dict(options, observed_at='2024-01-02T10:00:00Z')
+        sample = history.observe(json.loads(original), snapshot, observed_at=later['observed_at'], timezone='UTC')
+        budget = len(adapter.payload_bytes(sample))
+        self.assertGreater(budget, len(original))
+        with patch.object(adapter, 'history_module', return_value=history), \
+             patch.object(history, 'MAX_STATE_BYTES', budget):
+            with self.assertRaisesRegex(ValueError, 'history state byte limit'):
+                adapter.record_history(snapshot, **later)
+        self.assertEqual(self.state.read_bytes(), original)
         exact=original+b' '*(history.MAX_STATE_BYTES-len(original))
         self.state.write_bytes(exact)
         loaded,_=adapter.read_history_state(history,self.state)

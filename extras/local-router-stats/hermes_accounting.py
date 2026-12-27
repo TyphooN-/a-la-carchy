@@ -23,14 +23,12 @@ MAX_SAFE = 9007199254740991
 MAX_ROWS = 65536
 MAX_SOURCES = 4096
 # Canonical identities are independent baselines, not provider aggregates.
-MAX_HISTORY_SOURCES = 512
+MAX_HISTORY_SOURCES = 1024
 MAX_INPUT = 16 * 1024 * 1024
 
-# usage_history.MAX_STATE_BYTES: 512 retained identities x 61 dense cells
-# (31,232) + 512 events have a conservative compact-JSON envelope of 15,223,710
-# journal bytes (including transaction paths) and 15,297,696 public-history bytes.
-# Keep private preimages/state/exports and the public consumer at the same cap.
-MAX_OUTPUT = 16 * 1024 * 1024
+# Match usage_history.MAX_STATE_BYTES for dense journals, preimages and
+# exports. Canonical inputs keep their separate, smaller bound.
+MAX_OUTPUT = 32 * 1024 * 1024
 KEY_FIELDS = ('session_id', 'model', 'billing_provider', 'billing_base_url', 'billing_mode', 'task')
 COUNTERS = ('input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens',
             'reasoning_tokens', 'api_call_count')
@@ -41,7 +39,9 @@ CLOUD_HOSTS = {
     'anthropic': ('api.anthropic.com',), 'openrouter': ('openrouter.ai',),
     'google': ('generativelanguage.googleapis.com',), 'gemini': ('generativelanguage.googleapis.com',),
     'groq': ('api.groq.com',), 'deepseek': ('api.deepseek.com',),
-    'nous': ('inference-api.nousresearch.com',), 'xai': ('api.x.ai',),
+    'nous': ('inference-api.nousresearch.com',),
+    # Hermes sends Grok sign-ins through the CLI proxy; API keys stay on api.x.ai.
+    'xai': ('api.x.ai', 'cli-chat-proxy.grok.com'),
     'mistral': ('api.mistral.ai',), 'cerebras': ('api.cerebras.ai',),
     'together': ('api.together.xyz',), 'fireworks': ('api.fireworks.ai',),
 }
@@ -238,7 +238,7 @@ def fingerprint(path):
             before = os.fstat(fd)
             private_regular(before)
             with os.fdopen(os.dup(fd), 'rb') as stream:
-                data = stream.read(MAX_OUTPUT + 1)
+                data = stream.read(before.st_size + 1)
             after = os.fstat(fd)
             target = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
             fields = ('st_dev', 'st_ino', 'st_mode', 'st_size', 'st_mtime_ns', 'st_ctime_ns', 'st_nlink', 'st_uid')
@@ -362,15 +362,24 @@ def read_history_state(history, path):
 
 
 def export_records(history, state):
+    history.validate_state(state)
+    return _exports_from_validated(history, state)
+
+
+def _exports_from_validated(history, state):
     return {'accounting': history.accounting_record(state['sources'].values(), state['profile']),
-            'history': history.project_history(state)}
+            'history': history._project_validated(state)}
 
 
 def recover_exports(history, state, paths):
+    _publish_exports(state, paths, export_records(history, state))
+
+
+def _publish_exports(state, paths, records):
     transaction = state.get('transaction')
     if not isinstance(transaction, dict):
         raise ValueError('no committed export transaction')
-    records, preimages = export_records(history, state), {}
+    preimages = {}
     for key, record in records.items():
         target = transaction['targets'][key]
         expected = hashlib.sha256(payload_bytes(record)).hexdigest()
@@ -410,24 +419,30 @@ def record_history(snapshot, *, state_path, history_output, output, observed_at,
     with history_lock(state_path, history_output, output) as paths:
         state, preimage = read_history_state(history, paths['state'])
         # Validate new input/time/counts before attempting even pending exports.
-        updated = history.observe(state, snapshot, observed_at=observed_at, timezone=timezone)
-        records = export_records(history, updated)
-        for record in records.values():
-            payload_bytes(record)
-        if state is not None:
-            recover_exports(history, state, paths)
-            if updated['generation'] == state['generation']:
-                return state
-        updated['transaction'] = {'generation': updated['generation'], 'targets': {
-            key: {'path': str(paths[key]), 'preimage': preimage_digest(fingerprint(paths[key])),
-                  'payload': hashlib.sha256(payload_bytes(record)).hexdigest()}
-            for key, record in records.items()}}
-        history.validate_state(updated)
-        publish(updated, paths['state'], expected=preimage)
-        if preimage_digest(fingerprint(paths['state'])) != hashlib.sha256(payload_bytes(updated)).hexdigest():
-            raise ValueError('state commit readback differs')
-        recover_exports(history, updated, paths)
-        return updated
+        updated = history._observe_validated(state, snapshot, observed_at=observed_at, timezone=timezone)
+        return _commit_history(history, paths, state, preimage, updated)
+
+
+def _commit_history(history, paths, state, preimage, updated):
+    """Commit one validated observation while holding the history lock."""
+    # read_history_state and observe already checked both inventories. A full
+    # validation re-encodes every retained cell; do not repeat it for each view.
+    records = _exports_from_validated(history, updated)
+    digests = {key: hashlib.sha256(payload_bytes(record)).hexdigest() for key, record in records.items()}
+    if state is not None:
+        _publish_exports(state, paths, _exports_from_validated(history, state))
+        if updated['generation'] == state['generation']:
+            return state
+    updated['transaction'] = {'generation': updated['generation'], 'targets': {
+        key: {'path': str(paths[key]), 'preimage': preimage_digest(fingerprint(paths[key])),
+              'payload': digest} for key, digest in digests.items()}}
+    history._validate_envelope(updated)
+    publish(updated, paths['state'], expected=preimage)
+    if preimage_digest(fingerprint(paths['state'])) != hashlib.sha256(payload_bytes(updated)).hexdigest():
+        raise ValueError('state commit readback differs')
+    # Transaction metadata is private; the validated exports have not changed.
+    _publish_exports(updated, paths, records)
+    return updated
 
 
 def read_bytes(path, immutable=False, *, limit=MAX_INPUT):

@@ -265,6 +265,70 @@ class FeedTests(unittest.TestCase):
                           for source in json.loads(self.usage.read_bytes())['sources']},
                          {'default': 162, 'panel': 266, 'new-profile': 1055})
 
+    def test_today_recovers_when_sibling_crosses_512_after_a_gap(self):
+        from datetime import datetime
+        import shutil
+
+        self.dbpath = self.root/'state.db'
+        primary = self.database()
+        for i in range(511):
+            insert(primary, row(session_id=f'OLDER_{i}'))
+        primary.commit()
+
+        def publish(at):
+            result = self.cli(self.options(at))
+            self.assertEqual((result.returncode, result.stderr), (0, ''))
+            return json.loads(self.history.read_bytes())
+
+        publish('2024-03-04T10:00:00Z')
+        primary.execute("UPDATE session_model_usage SET input_tokens=107 WHERE session_id='PRIVATE_SESSION'")
+        primary.commit()
+        previous = publish('2024-03-04T10:01:00Z')['buckets']['day']
+        self.assertEqual(len(previous[0]['sources']), 512)
+        # A copied primary row is not another source. Neither the gap nor the
+        # newly discovered profile's lifetime counters belong to today's total.
+        sibling = self.profile_database('panel', row(input_tokens=900), row(session_id='NEW', input_tokens=200))
+        primary.execute("UPDATE session_model_usage SET input_tokens=150 WHERE session_id='PRIVATE_SESSION'")
+        primary.commit()
+        resumed = publish('2024-03-05T10:00:00Z')
+        self.assertEqual(len(resumed['sources']), 513)
+        self.assertEqual(resumed['buckets']['day'], previous)
+        self.assertEqual(resumed['coverage']['unallocated']['day']['total_tokens'], 43)
+        with closing(sqlite3.connect(sibling)) as db:
+            db.execute("UPDATE session_model_usage SET input_tokens=211 WHERE session_id='NEW'")
+            db.commit()
+        at = '2024-03-05T10:01:00Z'
+        current = publish(at)
+        self.assertEqual(current['buckets']['day'][:-1], previous)
+        self.assertEqual(len(current['buckets']['day'][-1]['sources']), 513)
+        extra = FEED.parent
+        collector = load(extra/'collector.py')
+        _, _, days = collector.cloud_days(current)
+        self.assertEqual(collector.cloud_cell(days[at[:10]]['openai-codex'])['total_tokens'], 11)
+
+        # Exercise the actual panel bindings, with no recorded Local sample.
+        stager = load(extra/'stage_plugin.py')
+        program = (extra/'history_consumer.js').read_text() + '\n'
+        program += stager.RECORDED_TOKEN_FUNCTIONS.split('  // One reactive pass', 1)[0]
+        program += 'function recordedCount' + stager.TOKEN_PANEL_FUNCTIONS.split('  function recordedCount', 1)[1]
+        bar = stager.TOKEN_PANEL_FUNCTIONS.split('readonly property string recordedTokenBarText:', 1)[1].split('\n', 1)[0]
+        program += '''
+const p = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const report = parseHistory(p.history), usage = {formatTokenCount: String};
+const view = selectDatedHistory(report, null, p.clock, {}, p.now);
+const recordedTotals = recordedDatedTokenTotals(recordedTokenTotalsFor([], null, p.usage, null), view);
+console.log(JSON.stringify([recordedTotals.cloud.today.known, recordedTotals.local.today,
+    recordedTotals.total.week, view.bars.at(-1).value, ''' + bar + ''']));'''
+        tick = int(datetime.fromisoformat(at).timestamp())
+        clock = load(extra/'calendar_clock.py').calendar_clock('UTC', tick)
+        node = shutil.which('node')
+        assert node is not None, 'Node is required for plugin readback'
+        result = subprocess.run([node, '-e', program], input=json.dumps({
+            'history': self.history.read_text(), 'usage': json.loads(self.usage.read_bytes()),
+            'clock': clock, 'now': tick * 1000}), capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [513, None, 18, 11, 'Tokens Today 11'])
+
     def test_replaced_profile_does_not_stop_default_or_reassign_copied_sessions(self):
         self.dbpath = self.root/'state.db'
         primary = self.database()
@@ -887,6 +951,24 @@ raise SystemExit(f.main(sys.argv[2:]))
         self.assertRegex(observed,r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$')
         self.assertEqual(json.loads(self.history.read_text())['coverage']['status'],'baseline-only')
 
+    def test_history_replacement_during_canonical_readback_is_refused(self):
+        db=self.database();feed=load();adapter=feed.adapter_module();args=self.arguments()
+        with patch.object(feed,'adapter_module',return_value=adapter):
+            feed.run(args)
+            before={p:p.read_bytes() for p in (self.state,self.history,self.usage)}
+            db.execute('UPDATE session_model_usage SET input_tokens=input_tokens+11');db.commit()
+            args.observed_at='2024-03-04T10:10:00Z'
+            read=adapter.read_json
+            def replace_state(path):
+                result=read(path)
+                replacement=self.state.with_name('replacement')
+                replacement.write_bytes(before[self.state]);replacement.chmod(0o600)
+                os.replace(replacement,self.state)
+                return result
+            with patch.object(adapter,'read_json',side_effect=replace_state),self.assertRaisesRegex(ValueError,'history changed'):
+                feed.run(args)
+            self.assertEqual({p:p.read_bytes() for p in before},before)
+
     def test_parsed_canonical_bytes_must_match_acquired_counters(self):
         db=self.database();feed=load();adapter=feed.adapter_module();args=self.arguments()
         with patch.object(feed,'adapter_module',return_value=adapter):
@@ -1325,10 +1407,11 @@ console.log(JSON.stringify({state:report.state,sources:view.sources.length,selec
     def test_full_identity_capacity_sustained_serialized_cli_consumer(self):
         import shutil
         db = self.database(); db.execute('DELETE FROM session_model_usage')
+        maximum = load().adapter_module().MAX_HISTORY_SOURCES
         unit = 10**11
         cloud = [row(session_id='PRIVATE_MAX_'+str(i), input_tokens=unit, output_tokens=unit,
                      cache_read_tokens=unit, cache_write_tokens=unit, reasoning_tokens=unit,
-                     api_call_count=unit) for i in range(512)]
+                     api_call_count=unit) for i in range(maximum)]
         times = ['2023-01-02T00:00:00Z','2023-01-02T00:05:00Z',
                  '2024-02-05T00:00:00Z','2024-02-05T00:05:00Z']
         for sample, when in enumerate(times):
@@ -1345,16 +1428,16 @@ console.log(JSON.stringify({state:report.state,sources:view.sources.length,selec
                 try: load().run(args)
                 except ValueError as error:
                     print('CAPACITY_ADMISSION_FAILURE_PROOF='+json.dumps({'observation':sample,'reason':str(error)}))
-            self.assertEqual(result.returncode,0,'full 512-identity legitimate sustained history: '+result.stderr)
+            self.assertEqual(result.returncode,0,'full capacity sustained history: '+result.stderr)
         history = json.loads(self.history.read_text()); state = json.loads(self.state.read_text())
-        self.assertEqual(len(state['sources']),512)
-        self.assertEqual(sum(len(b['sources']) for bs in state['buckets'].values() for b in bs),4096)
+        self.assertEqual(len(state['sources']),maximum)
+        self.assertEqual(sum(len(b['sources']) for bs in state['buckets'].values() for b in bs),8*maximum)
         self.assertEqual(len(state['events']),512)
-        self.assertEqual(history['coverage']['observed']['total_tokens'],512*3*4*unit)
+        self.assertEqual(history['coverage']['observed']['total_tokens'],maximum*3*4*unit)
         for grain in ('day','week','month','year'):
             self.assertEqual(history['coverage']['pruned'][grain]['total_tokens'],0,
                              'both recorded buckets remain inside each grain retention')
-            self.assertEqual(history['coverage']['unallocated'][grain]['total_tokens'],512*4*unit)
+            self.assertEqual(history['coverage']['unallocated'][grain]['total_tokens'],maximum*4*unit)
         self.assertGreater(self.history.stat().st_size,2*1024*1024,'legitimate wire fixture must discriminate old reader bound')
         self.assertGreater(self.state.stat().st_size,2*1024*1024,'legitimate journal must discriminate old state/target bound')
         consumer = FEED.with_name('history_consumer.js')
@@ -1365,18 +1448,93 @@ console.log(JSON.stringify({state:r.state,selected:v.selectedSources.length,erro
         result=subprocess.run([node,'-e',program],input=self.history.read_text(),capture_output=True,text=True,timeout=10)
         self.assertEqual(result.returncode,0,result.stderr)
         parsed=json.loads(result.stdout)
-        self.assertEqual(parsed['state'],'observed');self.assertEqual(parsed['selected'],512)
-        self.assertFalse(parsed['error']);self.assertEqual([s['value'] for s in parsed['summaries']],[512*4*unit]*4)
+        self.assertEqual(parsed['state'],'observed');self.assertEqual(parsed['selected'],maximum)
+        self.assertFalse(parsed['error']);self.assertEqual([s['value'] for s in parsed['summaries']],[maximum*4*unit]*4)
         before={p.name:p.read_bytes() for p in (self.canonical,self.state,self.history,self.usage)}
         again=self.cli(self.options(times[-1]));self.assertEqual(again.returncode,0,again.stderr)
         self.assertEqual({p.name:p.read_bytes() for p in (self.canonical,self.state,self.history,self.usage)},before)
         insert(db,row(session_id='PRIVATE_MAX_OVER'));db.commit()
         refused=self.cli(self.options('2024-02-05T00:10:00Z'))
         self.assertEqual(refused.returncode,2)
+        self.assertIn('[E_SOURCE_CAP]',refused.stderr)
         self.assertEqual({p.name:p.read_bytes() for p in (self.canonical,self.state,self.history,self.usage)},before)
-        print('CAPACITY_MAX_PROOF='+json.dumps({'identities':512,'rejected':513,'retained_cells':4096,'retained_events':512,
+        print('CAPACITY_MAX_PROOF='+json.dumps({'identities':maximum,'rejected':maximum+1,'retained_cells':8*maximum,'retained_events':512,
             'output_bytes':{name:len(data) for name,data in before.items()},'consumer':parsed,
             'cli_exits':[c['exit'] for c in self.calls],'last_good_preserved':True},sort_keys=True))
+
+    def test_dense_history_advances_under_cli_limits(self):
+        from copy import deepcopy
+        from datetime import date, timedelta
+        import shutil
+
+        adapter = load().adapter_module()
+        history = adapter.history_module()
+        db = self.database()
+        for i in range(1023):
+            insert(db, row(session_id=f'DENSE_{i}'))
+        db.commit()
+        last = date(2024, 12, 31)
+        dates = ({date(year, 1, 2) for year in range(2020, 2024)} |
+                 {date(2024, month, 1) for month in range(1, 13)} |
+                 {last - timedelta(weeks=i) for i in range(13)} |
+                 {last - timedelta(days=i) for i in range(31)})
+        first = self.cli(self.options(f'{min(dates)}T10:00:00Z'))
+        self.assertEqual(first.returncode, 0, first.stderr)
+        state = json.loads(self.state.read_bytes())
+        canonical = json.loads(self.canonical.read_bytes())
+        # Measure one stationary source across every retained calendar bucket.
+        # Replicate its zero intervals, not its identity or cumulative counters.
+        sample = adapter.canonical_snapshot(canonical['rows'][:1], 'default')
+        template = None
+        for day in sorted(dates):
+            for minute in ('00', '01'):
+                template = history.observe(template, sample, observed_at=f'{day}T10:{minute}:00Z', timezone='UTC')
+        assert template is not None
+        ids = sorted(state['sources'])
+        self.assertEqual(len(ids), 1024)
+        state['observedAt'] = canonical['observedAt'] = template['observedAt']
+        state['generation'] = state['transaction']['generation'] = template['generation']
+        for source in state['sources'].values():
+            source['lastObservedAt'] = state['observedAt']
+            source['coverage'] = deepcopy(template['coverage'])
+            source['coverage']['prunedEvents'] = state['generation']
+        state['events'] = []
+        for identity in ids[-history.MAX_EVENTS:]:
+            state['events'].append(dict(template['events'][-1], sourceId=identity))
+            state['sources'][identity]['coverage']['prunedEvents'] -= 1
+        state['coverage'] = history.aggregate_coverage(s['coverage'] for s in state['sources'].values())
+        state['buckets'] = template['buckets']
+        for buckets in state['buckets'].values():
+            for bucket in buckets:
+                bucket['sources'] = dict.fromkeys(ids, next(iter(bucket['sources'].values())))
+        records = adapter.export_records(history, state)
+        for key, path in (('accounting', self.usage), ('history', self.history)):
+            payload = adapter.payload_bytes(records[key])
+            state['transaction']['targets'][key]['payload'] = hashlib.sha256(payload).hexdigest()
+            path.write_bytes(payload)
+        self.state.write_bytes(adapter.payload_bytes(state))
+        self.canonical.write_bytes(adapter.payload_bytes(canonical))
+        del records, state, payload
+
+        db.execute("UPDATE session_model_usage SET input_tokens=111 WHERE session_id='PRIVATE_SESSION'")
+        db.commit()
+        result = self.cli(self.options(f'{last}T10:02:00Z'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        public = json.loads(self.history.read_bytes())
+        cells = sum(len(b['sources']) for bs in public['buckets'].values() for b in bs)
+        self.assertEqual(cells, 62464)
+        self.assertEqual(sum(s['counts']['total_tokens'] for s in public['buckets']['day'][-1]['sources']), 11)
+        program = FEED.with_name('history_consumer.js').read_text() + '''
+const report = parseHistory(require('fs').readFileSync(0, 'utf8'));
+console.log(JSON.stringify([report.state, report.summaries.map(s => s.value)]));'''
+        node = shutil.which('node')
+        assert node is not None, 'Node is required for plugin readback'
+        with self.history.open('rb') as stream:
+            parsed = subprocess.run([node, '-e', program], stdin=stream, capture_output=True, text=True, timeout=10)
+        self.assertEqual(parsed.returncode, 0, parsed.stderr)
+        self.assertEqual(json.loads(parsed.stdout), ['observed', [11, 11, 11, 11]])
+        print('CAPACITY_MAX_PROOF=' + json.dumps({'cells': cells, 'journal': self.state.stat().st_size,
+                                                  'public': self.history.stat().st_size}))
 
     def test_identity_lifetime_and_counter_overflow_preserve_last_good(self):
         db=self.database(); db.execute('DELETE FROM session_model_usage')
@@ -1386,7 +1544,7 @@ console.log(JSON.stringify({state:r.state,selected:v.selectedSources.length,erro
         # Establish measured-zero facts, not just discardable undated baselines.
         self.assertEqual(self.cli(self.options('2024-03-04T10:05:00Z')).returncode,0)
         retained=json.loads(self.state.read_text())
-        self.assertEqual(sum(len(b['sources']) for bs in retained['buckets'].values() for b in bs),2048)
+        self.assertEqual(sum(len(b['sources']) for bs in retained['buckets'].values() for b in bs),4*maximum)
         files=(self.canonical,self.state,self.history,self.usage)
         before={p.name:p.read_bytes() for p in files}
         db.execute('DELETE FROM session_model_usage')
@@ -1422,20 +1580,21 @@ console.log(JSON.stringify({state:r.state,selected:v.selectedSources.length,erro
 
     def test_unreferenced_identity_retires_through_actual_cli_without_backfill(self):
         db=self.database();db.execute('DELETE FROM session_model_usage')
-        for i in range(512):insert(db,row(session_id='PRIVATE_RETIRE_'+str(i)))
+        maximum = load().adapter_module().MAX_HISTORY_SOURCES
+        for i in range(maximum):insert(db,row(session_id='PRIVATE_RETIRE_'+str(i)))
         db.commit();self.assertEqual(self.cli().returncode,0)
         initial=json.loads(self.state.read_text())
         self.assertNotIn('retired',initial)
-        db.execute('DELETE FROM session_model_usage WHERE session_id=?',('PRIVATE_RETIRE_511',))
+        db.execute('DELETE FROM session_model_usage WHERE session_id=?',(f'PRIVATE_RETIRE_{maximum-1}',))
         insert(db,row(session_id='PRIVATE_RETIRE_NEW'));db.commit()
         admitted=self.cli(self.options('2024-03-04T10:10:00Z'))
         self.assertEqual(admitted.returncode,0,admitted.stderr)
         after=json.loads(self.state.read_text())
-        self.assertEqual(len(after['sources']),512)
+        self.assertEqual(len(after['sources']),maximum)
         self.assertEqual(len(set(initial['sources'])-set(after['sources'])),1)
         self.assertEqual(len(set(after['sources'])-set(initial['sources'])),1)
         self.assertEqual(after['retired']['sources'],1)
-        self.assertEqual(after['coverage']['events']['baseline'],513)
+        self.assertEqual(after['coverage']['events']['baseline'],maximum+1)
         self.assertEqual(after['coverage']['observed']['total_tokens'],0)
         self.assertEqual(json.loads(self.history.read_text())['coverage']['observed']['total_tokens'],0)
 

@@ -378,7 +378,7 @@ def run(args):
                        (args.canonical_output,args.history_state,args.history_output,args.output))])}
         previous = None
         if preimage is not None:
-            previous = json.loads(adapter.read_bytes(args.canonical_output, limit=adapter.MAX_OUTPUT),
+            previous = json.loads(adapter.read_bytes(args.canonical_output, limit=adapter.MAX_INPUT),
                                   object_pairs_hook=adapter.unique_object)
             if (not isinstance(previous, dict) or any(previous.get(k) != v for k,v in binding.items()) or
                     previous.get('contract') != 'hermes-session-model-usage/1' or
@@ -410,7 +410,8 @@ def run(args):
         observed_at = args.observed_at or datetime.now(utc_timezone.utc).replace(microsecond=0).isoformat()
         # All semantic input/history checks run before canonical publication.
         expected_snapshot = adapter.canonical_snapshot(rows,args.profile)
-        history.observe(state, expected_snapshot, observed_at=observed_at, timezone=args.timezone)
+        updated = history._observe_validated(state, expected_snapshot, observed_at=observed_at,
+                                             timezone=args.timezone)
         if adapter.fingerprint(args.history_state) != state_preimage:
             raise ValueError('history changed during acquisition')
         record = {'contract':'hermes-session-model-usage/1', 'counterSemantics':'hermes-canonical/1',
@@ -424,8 +425,12 @@ def run(args):
         if (snapshot != expected_snapshot or
                 adapter.preimage_digest(adapter.fingerprint(args.canonical_output)) != expected_digest):
             raise ValueError('parsed canonical export differs from acquired source')
-        return adapter.record_history(snapshot, state_path=args.history_state, history_output=args.history_output,
-                                      output=args.output, observed_at=observed_at, timezone=args.timezone)
+        # Reuse the validated observation only if the same journal is still
+        # current under the writer lock. Never rebase a sample on a racing write.
+        with adapter.history_lock(args.history_state, args.history_output, args.output) as paths:
+            if adapter.fingerprint(paths['state']) != state_preimage:
+                raise ValueError('history changed during canonical publication')
+            return adapter._commit_history(history, paths, state, state_preimage, updated)
 
 
 @contextmanager

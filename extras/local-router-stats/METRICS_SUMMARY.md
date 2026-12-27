@@ -14,12 +14,19 @@ the entire optional summary without discarding valid token history. Zero phase
 throughput is unobserved (an empty averaging bucket), not a fabricated zero speed;
 zero processing is a legitimate observed activity value. Missing is not zero.
 
-These are **engine-reported averages over recorded work**, not instantaneous
-speed, not task-bound measurements, and not token-count deltas divided by the
-poll interval. Prompt batches and completed generation crediting differ from live
-slot progress; the engine may reset its averaging buckets on metrics scrapes.
-There is no inferred request-completion timestamp or exact averaging interval.
-The existing sampled current-task rate path remains separate and unchanged.
+Scraping can clear the short-term averages even while a request is processing.
+For each missing or zero phase gauge, use that worker's cumulative tokens divided
+by its corresponding processing seconds from the **same scrape**:
+`prompt_tokens_total / prompt_seconds_total` or
+`tokens_predicted_total / tokens_predicted_seconds_total`. A missing, duplicate,
+invalid or zero duration disables only that fallback. Before a worker has recorded
+work for a phase there may still be no rate to show.
+
+These are **engine averages over recorded work**, not instantaneous speeds or
+changes in token counts divided by the polling interval. Generation totals can
+include the first token, whereas the short-term gauge can count decode steps;
+generation work may only be credited at completion. `rateScope` identifies the
+phases using worker totals. The sampled current-task path remains separate.
 
 The generated Local text uses metrics only when its own worker/time binding is
 fresh, validated and compatible with the row. It labels that path `Engine

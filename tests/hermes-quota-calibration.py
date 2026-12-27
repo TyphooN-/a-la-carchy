@@ -747,6 +747,7 @@ class CalibrationTests(unittest.TestCase):
 
     def test_capacity_bounds_are_serializable_and_corrupt_journals_are_not_adopted(self):
         module=load(CLI,'calibration_capacity');adapter=module.sibling('hermes_accounting')
+        self.assertEqual(module.MAX_SOURCES, adapter.MAX_HISTORY_SOURCES)
         self.principals=[format(i,'064x') for i in range(module.MAX_ACCOUNTS)]
         self.reset=NOW+500000
         self.used={p:.5 for p in self.principals};self.inputs()
@@ -765,7 +766,7 @@ class CalibrationTests(unittest.TestCase):
         module.validate_state(state,adapter,state['config'])
         self.assertLess(len(adapter.payload_bytes(state)),module.MAX_BYTES)
         self.assertLess(len(adapter.payload_bytes(module.project(state))),module.MAX_BYTES)
-        print('PASSIVE_CAPACITY_PROOF='+json.dumps(dict(accounts=256,sources=512,samplesPerAccount=24,
+        print('PASSIVE_CAPACITY_PROOF='+json.dumps(dict(accounts=256,sources=module.MAX_SOURCES,samplesPerAccount=24,
             stateBytes=len(adapter.payload_bytes(state)),outputBytes=len(adapter.payload_bytes(module.project(state))))))
         state['samples'][self.principals[0]].append(sample)
         with self.assertRaises(ValueError):module.validate_state(state,adapter,state['config'])

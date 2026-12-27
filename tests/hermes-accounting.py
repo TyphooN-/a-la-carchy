@@ -197,6 +197,11 @@ class EndpointProvenanceTests(unittest.TestCase):
                     self.assertEqual(adapter.project([values], 'default')['sources'], [])
                     self.assertEqual(adapter.canonical_snapshot([values], 'default')['sources'], [])
 
+    def test_grok_sign_in_proxy_is_admitted(self):
+        # Literal, so Hermes moving its sign-in address again can't be hidden by CLOUD_HOSTS.
+        route = 'https://cli-chat-proxy.grok.com/v1'
+        self.assertEqual(load(ADAPTER).admitted_provider('xai-oauth', route), 'xai')
+
     def test_explicit_supported_hosts_default_routes_and_alias_stay_admitted(self):
         adapter = load(ADAPTER)
         providers = dict(adapter.CLOUD_HOSTS)

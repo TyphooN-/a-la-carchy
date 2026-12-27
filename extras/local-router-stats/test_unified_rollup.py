@@ -333,9 +333,10 @@ class HistoryCapacity(unittest.TestCase):
         state = self.run_observations(None, self.rows(0, cap), '2026-11-05T16:00:00Z')
         state = self.run_observations(state, [], '2026-11-05T16:01:00Z')
         arrival = self.run_observations(state, self.rows(cap, cap + 2), '2026-11-05T16:02:00Z')
-        self.assertEqual(len(arrival['sources']), cap, 'two journal-expired identities retire for two arrivals')
-        self.assertNotIn(format(0, '064x'), arrival['sources'])
-        self.assertIn(format(2, '064x'), arrival['sources'], 'identities with retained facts stay')
+        # Only the tail of the missing events survives alongside the two arrivals.
+        retained = self.producer.MAX_EVENTS - 2
+        expected = set(range(cap - retained, cap + 2))
+        self.assertEqual(set(arrival['sources']), {format(i, '064x') for i in expected})
         self.assertTrue(arrival['sources'][format(cap + 1, '064x')]['present'])
         self.assertEqual(arrival['coverage']['events']['baseline'], cap + 2, 'retirement keeps lifetime coverage')
         self.assertEqual(arrival['coverage']['events']['missing'], cap)
@@ -364,8 +365,10 @@ class HistoryCapacity(unittest.TestCase):
 
     def test_all_history_readers_share_the_finite_dense_budget(self):
         accounting = load('capacity_accounting', SOURCES/'hermes_accounting.py')
-        observed = run_node('out.cells=H.historyCellLimit;out.bytes=H.historyByteLimit;')
-        self.assertEqual(observed, {'cells': self.producer.MAX_CELLS,
+        observed = run_node('out.sources=H.historySourceLimit;out.cells=H.historyCellLimit;out.bytes=H.historyByteLimit;')
+        self.assertEqual(accounting.MAX_HISTORY_SOURCES, self.producer.MAX_HISTORY_SOURCES)
+        self.assertEqual(collector.HISTORY_SOURCES, self.producer.MAX_HISTORY_SOURCES)
+        self.assertEqual(observed, {'sources': self.producer.MAX_HISTORY_SOURCES, 'cells': self.producer.MAX_CELLS,
                                     'bytes': self.producer.MAX_STATE_BYTES})
         self.assertEqual(accounting.MAX_OUTPUT, self.producer.MAX_STATE_BYTES)
         self.assertEqual(collector.HISTORY_LIMIT, self.producer.MAX_STATE_BYTES)
@@ -381,7 +384,7 @@ class HistoryCapacity(unittest.TestCase):
         state = restored
         state = self.run_observations(state, [], '2026-11-05T16:01:00Z')
         state = self.run_observations(state, self.rows(cap, cap + 2), '2026-11-05T16:02:00Z')
-        self.assertEqual(state['retired']['sources'], 2)
+        self.assertEqual(state['retired']['sources'], cap + 2 - self.producer.MAX_EVENTS)
         state = self.producer.validate_state(json.loads(json.dumps(state)))
         state = self.run_observations(state, self.rows(0, 1, total=1000), '2026-11-05T16:03:00Z')
         source = state['sources'][format(0, '064x')]

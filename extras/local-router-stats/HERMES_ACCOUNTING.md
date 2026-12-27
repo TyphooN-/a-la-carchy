@@ -231,17 +231,17 @@ send that private envelope (explicit target paths/preimage hashes) to UI consume
 
 - Canonical input: at most 16 MiB, 65,536 rows, 2,048 characters per identity
   field. SQLite queries have a two-second progress deadline. Existing route
-  admission is unchanged. The history inventory admits at most **512 retained
+  admission is unchanged. The history inventory admits at most **1,024 retained
   source IDs**, not an ever-growing lifetime union. Under capacity pressure an
   absent identity retires only when **no retained cell or event references it**.
   Its lifetime coverage folds into the private `retired` aggregate; its canonical
   ID is never rewritten or merged with a provider/profile. A later return of
   that ID starts a fresh undated baseline, never a guessed catch-up delta.
   Identities holding any retained fact, including a measured-zero cell, cannot
-  retire. If more than 512 are still needed, the new observation is refused
+  retire. If more than 1,024 are still needed, the new observation is refused
   before publication rather than discarding facts or resetting the last-good state.
 - At most **31 recorded day, 13 recorded week, 12 recorded month, 5 recorded year
-  buckets**, **31,232 source/bucket cells** (512 identities in all 61 buckets),
+  buckets**, **62,464 source/bucket cells** (1,024 identities in all 61 buckets),
   and **512 source observation events**. These are counts of recorded buckets,
   not promised rolling calendar coverage. Pruning removes oldest keys within a
   grain and oldest journal events. Cell pressure never removes another grain's
@@ -249,7 +249,7 @@ send that private envelope (explicit target paths/preimage hashes) to UI consume
   event markers remain in coverage summaries. This finite contract does not
   promise admission of arbitrary new identities while all slots retain facts.
 - Private state/target readers, accounting/history exports and the public history
-  parser share a **16 MiB encoded-byte** ceiling. The separate unified daily
+  parser share a **32 MiB encoded-byte** ceiling. The separate unified daily
   roll-up publication/`parseRollup` ceiling remains **4 MiB**. All counters,
   derived values, coverage seconds/intervals, generations and cumulative sums
   must be integers in **0…9,007,199,254,740,991** (booleans are not integers).
@@ -270,22 +270,22 @@ send that private envelope (explicit target paths/preimage hashes) to UI consume
   migration. The optional private aggregate preserves retired lifetime coverage;
   public filtering/coverage remains derived from the selected retained sources.
   Retirement does not backfill tokens or silently reclaim still-retained facts.
-- A conservative compact-JSON envelope charges all numeric fields 16 digits,
-  longest supported provider/64-character profile, a 128-character timezone,
-  all 31,232 cells, 512 events and 61 bucket envelopes. It also includes the
-  optional retired summary and two maximally escaped 4,096-character transaction
-  paths. Including a final newline, the independently constructed upper bounds
-  are **15,220,626 journal bytes** and **15,294,634 public-history bytes**, below
-  16 MiB. Independent field maxima need not coexist: this envelope is a size
-  upper bound, not a fabricated valid recording. Sanitized feed output remains
-  small and the canonical input/cardinality limits have not been raised.
-- A separately validated synthetic dense journal contains all 512 identities
-  and 31,232 measured-zero cells. Its 9,921,902-byte public projection loads
-  through the actual generated history `FileView` and shared JavaScript consumer
-  under an enforced 1 GiB RAM/no-swap envelope. Padding that valid JSON to exactly
-  16 MiB is accepted; one further byte is rejected. This is offscreen transport
-  proof, not whole-panel compatibility, live desktop acceptance or a portable
-  RSS/latency guarantee. Keep independent final-source acceptance separate.
+- The compact-JSON budget doubles with the identity and cell limits. The
+  previous 512-source envelope (16-digit counters, maximum field widths,
+  transaction paths and 512 events) was under 16 MiB for both private and
+  public history. Only the per-source and per-cell portions double; bucket
+  headers, transaction paths, the retired summary and event limits do not.
+  Serialized size is checked independently of count limits. In an isolated
+  offscreen check, the generated Quickshell `FileView` and Node both read
+  62,464 cells from a synthetic CLI export, accepted the same JSON padded
+  to exactly 32 MiB and rejected it one byte over. This checks admission,
+  not a latency or memory guarantee for the running desktop.
+- `E_SOURCE_CAP` means too many admitted or still-referenced identities, not an
+  oversized database. Increasing `--max-source-bytes` will not clear it. Update
+  the feed, history adapter, roll-up reader and panel consumer together; retain
+  the existing state and exports. After a long gap, the first observation
+  leaves the gap undated. The next timely interval can supply today's total;
+  neither a new baseline nor a missing Local sample is a measured zero.
 - State/accounting/history must be distinct explicit absolute destinations in
   existing owned, no-symlink directories not writable by group/other. Existing
   files must be private singly-linked owned bounded regular files; hardlinks,
@@ -302,7 +302,7 @@ send that private envelope (explicit target paths/preimage hashes) to UI consume
   fsync, atomic replacement and readback. Each history target has one deterministic
   owned temporary name; a valid private stale temporary is replaced on retry,
   never followed/truncated if foreign, symlinked or hardlinked. Across crashes the
-  three targets plus their at-most-one temporaries are at most six 16-MiB files,
+  three targets plus their at-most-one temporaries are at most six 32-MiB files,
   plus the zero-byte ledger lock and one zero-byte publication lock per target,
   excluding supplied input, legacy unknown files and filesystem overhead.
 - **Before a state commit**, failure leaves counters unadvanced and exports
@@ -391,7 +391,7 @@ supplemental store does not stop healthy stores, substitute zeroes, or rebind th
 recorded owner; the previous binding and dated history are retained. An unavailable
 primary still fails closed. Discovery scans at most 128 directory entries and
 retains at most 16 supplemental store bindings. Existing per-store read limits and
-the combined 512-identity history limit still apply.
+the combined 1,024-identity history limit still apply.
 
 A single `mode=ro` SQLite connection and explicit read transaction establish one
 committed schema/ledger view, including committed WAL. Normal concurrent WAL
@@ -453,11 +453,12 @@ tokens; a missed poll or unobserved reset is not reconstructed.
   replacement/racing sources fail without publishing new counters or zeros.
 - Acquisition is limited to 3 seconds (SQLite progress plus row/deadline checks),
   100 ms SQLite lock waits, 65,536 scanned rows, 16 MiB encoded selected-row bytes,
-  and 512 admitted canonical cloud identities (also the history lifetime
-  bound). Scanned rows include excluded routes; history identities retain the
-  complete session/model/route key for independent reset/baseline comparisons.
+  and 1,024 admitted canonical cloud identities across profiles after
+  deduplication. The same limit applies to retained history identities. Scanned
+  rows include excluded routes; history identities retain the complete
+  session/model/route key for independent reset/baseline comparisons.
   The provider/profile aggregate in `usage.json` does not collapse those history
-  identities: 129 distinct cloud identities are supported, 513 refuse, while
+  identities: 1,024 distinct cloud identities are supported, 1,025 refuse, while
   excluded rows consume only the separate scanned-row/byte bounds.
   The default is **1 GiB main DB** and 128 MiB per sidecar, checked before/after.
   An explicit `--max-source-bytes` may raise only the main-file ceiling, up to
@@ -578,7 +579,7 @@ or installed runtime activation. Parent owns independent acceptance and any live
 **Historical tranche, not the current UI or admission contract.** The initial
 4 MiB/2,048-cell limits, source-selection controls and latest-retained-date
 presentation described below are preserved as implementation/proof history.
-The current shared history contract above admits 16 MiB and 31,232 cells;
+The current shared history contract above admits 32 MiB and 62,464 cells;
 combined views use the shared calendar clock. The generated popup has no source
 picker and uses a bounded vertical per-source viewport, not horizontal chart
 scrolling. See the current Observed history section in `README.md`. The separate
@@ -609,8 +610,8 @@ or non-Monday week keys, duplicate/unknown source IDs, unsanitized identities,
 unsupported cloud providers, wrong attribution, invalid UTC observation bounds,
 coverage conservation errors and inconsistent retained-event summaries. It
 accepts only the complete four-grain public projection, not filtered single-grain
-exports or the private journal. Limits mirror the public backend: 4 MiB UTF-8,
-512 sources, 31/13/12/5 buckets, 2,048 cells, 512 events; JSON nesting is capped at
+exports or the private journal. Limits mirror the public backend: 32 MiB UTF-8,
+1,024 sources, 31/13/12/5 buckets, 62,464 cells, 512 events; JSON nesting is capped at
 32. Calendar allocation and actual IANA-zone-rule admission remain the producer's
 responsibility: QML does not reconstruct timezone transitions or validate raw
 source authenticity. The source IDs establish sanitized references, not trust,
@@ -631,7 +632,7 @@ replaced; end-to-end keyboard dispatch remains a parent review obligation.
 
 Native `Ui.Button` controls select sources, any of the eight canonical counters,
 calendar grain, and combined or per-source display. Source membership is dynamic,
-up to the public schema's 512-source bound, with no two-account assumption. Explicit
+up to the public schema's 1,024-source bound, with no two-account assumption. Explicit
 ID selection (including `[]`) survives `FileView` reloads, malformed/recovered files
 and absent/removed sources without defaulting to all. Initial untouched selection
 uses all available sources; **All sources** captures the current membership and

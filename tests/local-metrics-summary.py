@@ -16,6 +16,8 @@ LISTING = json.dumps({'data': [{'id': 'heretic', 'status': {'value': 'loaded'}}]
 METRICS = '\n'.join(('llamacpp:prompt_tokens_total 100', 'llamacpp:tokens_predicted_total 20',
                      'llamacpp:prompt_tokens_seconds 1234.5', 'llamacpp:predicted_tokens_seconds 32.25',
                      'llamacpp:requests_processing 1'))
+EMPTY_BUCKETS = (METRICS.replace('1234.5', '0').replace('32.25', '0')
+                 + '\nllamacpp:prompt_seconds_total .25\nllamacpp:tokens_predicted_seconds_total 2e0')
 
 
 class MetricsSummaryTests(unittest.TestCase):
@@ -48,6 +50,51 @@ class MetricsSummaryTests(unittest.TestCase):
             record = ledger.record(100, live)
             self.assertEqual(record['localLive']['models'][0]['engineMetrics'], summary)
             self.assertNotIn('SECRET', json.dumps(record))
+
+    def test_empty_buckets_use_same_scrape_worker_averages_even_after_a_minute(self):
+        def worker(model, pid, for_slots=False):
+            if for_slots:
+                raise ValueError('synthetic slot refusal')
+            return 'fixture-boot:20:888', 9001
+
+        with tempfile.TemporaryDirectory() as td:
+            ledger = c.Ledger(Path(td) / 'synthetic.db')
+            self.addCleanup(ledger.db.close)
+            sampler = c.LiveSampler()
+            with patch.object(c, 'get', side_effect=[LISTING, EMPTY_BUCKETS] * 2) as get, \
+                 patch.object(c, 'worker', side_effect=worker), patch.object(c, 'router_pid', return_value=10):
+                for now in (100, 175):
+                    record = ledger.record(now, c.sample(ledger, now, sampler=sampler))
+                    row = record['localLive']['models'][0]
+                    summary = row['engineMetrics']
+                    self.assertEqual(summary['activeRequests'], 1)
+                    self.assertEqual(summary['observedAt'], now)
+                    self.assertEqual((summary['promptTokPerSec'], summary['generationTokPerSec']), (400, 10))
+                    self.assertIn('worker totals', summary['rateScope'])
+                    self.assertIsNone(row['promptTokPerSec'])
+                    self.assertIsNone(row['generationTokPerSec'])
+                    self.assertEqual(record['todayTotalTokens'], 0)
+            self.assertEqual([x.args[1] for x in get.call_args_list], ['/models', '/metrics'] * 2)
+
+    def test_each_phase_prefers_its_gauge_and_requires_usable_totals_to_fall_back(self):
+        def rates(text):
+            summary = c.engine_metrics(text, 'fixture:20:888', 100)
+            self.assertEqual(summary['activeRequests'], 1)
+            return summary['promptTokPerSec'], summary['generationTokPerSec']
+
+        self.assertEqual(rates(EMPTY_BUCKETS.replace('prompt_tokens_seconds 0', 'prompt_tokens_seconds 77')), (77, 10))
+        self.assertEqual(rates(EMPTY_BUCKETS.replace('predicted_tokens_seconds 0', 'predicted_tokens_seconds 88')), (400, 88))
+        self.assertEqual(rates(EMPTY_BUCKETS.replace('llamacpp:prompt_tokens_seconds 0\n', '')), (400, 10))
+        self.assertEqual(rates(EMPTY_BUCKETS.replace('predicted_total 20', 'predicted_total 0')), (400, None))
+        self.assertEqual(rates(EMPTY_BUCKETS.replace('tokens_total 100', 'tokens_total ' + str(c.MAX_SAFE))), (None, 10))
+        self.assertEqual(rates(EMPTY_BUCKETS + '\nllamacpp:prompt_seconds_total .25'), (None, 10))
+        for value in ('0', '-1', 'NaN', 'inf', '1_2', '1e-10000', '1e99', '1 2', ''):
+            with self.subTest(value=value):
+                bad = EMPTY_BUCKETS.replace('.25', value)
+                self.assertEqual(rates(bad), (None, 10))
+                self.assertEqual(rates(bad.replace('prompt_tokens_seconds 0', 'prompt_tokens_seconds 77')), (77, 10))
+        self.assertIsNone(c.engine_metrics(EMPTY_BUCKETS.replace('prompt_tokens_seconds 0', 'prompt_tokens_seconds NaN'),
+                                           'fixture:20:888', 100))
 
     def test_optional_numeric_grammar_does_not_normalize_non_prometheus_values(self):
         for value in ('١', '1_000', '1e-10000'):

@@ -23,17 +23,16 @@ MAX_GAP_SECONDS = 6 * 60 * 60
 # bounded journal) retire: lifetime coverage folds into the private `retired`
 # summary and a later reappearance is a new baseline. Anything still beyond the
 # inventory is refused before any publication.
-MAX_HISTORY_SOURCES = 512
+MAX_HISTORY_SOURCES = 1024
 MAX_BUCKETS = {'day': 31, 'week': 13, 'month': 12, 'year': 5}
 # Dense retention: each retained identity may hold one cell, measured zero
 # included, in every retained recorded bucket; only per-grain retention prunes.
 MAX_CELLS = MAX_HISTORY_SOURCES * sum(MAX_BUCKETS.values())
 MAX_EVENTS = 512
 # Shared by the private state/target readers and exports (hermes_accounting
-# MAX_OUTPUT) and the public collector/JS readers. At the caps above, a
-# conservative compact-JSON envelope charging every counter 16 digits is
-# 15,223,710 journal and 15,297,696 public-history bytes.
-MAX_STATE_BYTES = 16 * 1024 * 1024
+# MAX_OUTPUT) and the public collector/JS readers. Double the dense budget
+# with the source inventory; event retention stays independent of population.
+MAX_STATE_BYTES = 32 * 1024 * 1024
 PROVIDERS = frozenset(('openai', 'openai-codex', 'anthropic', 'openrouter', 'google', 'gemini',
                        'groq', 'deepseek', 'nous', 'xai', 'mistral', 'cerebras', 'together', 'fireworks'))
 
@@ -401,6 +400,12 @@ def validate_state(state):
         for remaining, lifetime in vectors:
             if any(remaining[key] > lifetime[key] for key in remaining) or (not total['prunedEvents'] and remaining != lifetime):
                 raise ValueError('retained observation counts exceed coverage')
+    _validate_envelope(state)
+    return state
+
+
+def _validate_envelope(state):
+    """Check the final journal after adding private transaction metadata."""
     if 'transaction' in state:
         transaction = state['transaction']
         exact_keys(transaction, ('generation', 'targets'))
@@ -415,9 +420,9 @@ def validate_state(state):
             if target['preimage'] is not None:
                 source_id(target['preimage'])
             source_id(target['payload'])
-    if len(json.dumps(state, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()) > MAX_STATE_BYTES:
+    # The compact encoding is ASCII; key order cannot change the byte count.
+    if len(json.dumps(state, separators=(',', ':'), allow_nan=False)) > MAX_STATE_BYTES:
         raise ValueError('history state byte limit')
-    return state
 
 
 def prune(state):
@@ -473,9 +478,14 @@ def record_event(state, source, status, start, end, delta=None, allocated=()):
 
 def observe(state, snapshot, *, observed_at, timezone):
     """Pure transform. Repeated identical instants are idempotent, not new zeroes."""
-    validate_snapshot(snapshot)
     if state is not None:
         validate_state(state)
+    return _observe_validated(state, snapshot, observed_at=observed_at, timezone=timezone)
+
+
+def _observe_validated(state: dict[str, Any] | None, snapshot, *, observed_at, timezone):
+    """The prior journal was validated at admission; always check the new sample."""
+    validate_snapshot(snapshot)
     now, zone = instant(observed_at), calendar_zone(timezone)
     # Strip optional timestamps and canonicalize source order before digesting,
     # matching validate_state's stable projection without changing source IDs.
@@ -499,8 +509,15 @@ def observe(state, snapshot, *, observed_at, timezone):
             raise ValueError('backward or conflicting repeated observation')
         if now == before:
             return deepcopy(state)
-    updated: dict[str, Any] = deepcopy(state)
-    updated.pop('transaction', None)
+    # Each admitted cell contains two integers and one flat counter map.
+    # Detach them without deepcopy's memo for every cell in dense history.
+    updated: dict[str, Any] = deepcopy({k: v for k, v in state.items() if k not in ('transaction', 'buckets')})
+    updated['buckets'] = {}
+    for grain, buckets in state['buckets'].items():
+        updated['buckets'][grain] = []
+        for bucket in buckets:
+            cells = {key: dict(cell, counts=cell['counts'].copy()) for key, cell in bucket['sources'].items()}
+            updated['buckets'][grain].append({'key': bucket['key'], 'sources': cells})
     before = instant(state['observedAt'])
     seconds = int((now - before).total_seconds())
     end_keys = bucket_keys(now, zone)
@@ -516,8 +533,9 @@ def observe(state, snapshot, *, observed_at, timezone):
                                 (old['profile'], old['provider']) != (current['profile'], current['provider'])):
             raise ValueError('history source provenance changed')
         current = {key: value for key, value in current.items() if key not in ('firstSeen', 'lastSeen')}
-        source = deepcopy(old) if old else dict(deepcopy(current), firstObservedAt=timestamp,
-                                                baselineAt=timestamp, coverage=empty_coverage())
+        source = updated['sources'].get(source_id)
+        if source is None:
+            source = dict(current, firstObservedAt=timestamp, baselineAt=timestamp, coverage=empty_coverage())
         source.update(counts=deepcopy(current['counts']), present=True, lastObservedAt=timestamp)
         updated['sources'][source_id] = source
         # Same-day dating is disabled: allocating cumulative counters to
@@ -572,6 +590,11 @@ def public_coverage(coverage, has_sources):
 def project_history(state, *, providers=None, profiles=None, source_ids=None, grain=None):
     """Detached filtered view, never a mutation, backfill, or missing-bucket zero."""
     validate_state(state)
+    return _project_validated(state, providers=providers, profiles=profiles, source_ids=source_ids, grain=grain)
+
+
+def _project_validated(state, *, providers=None, profiles=None, source_ids=None, grain=None):
+    """Project a state just admitted by validate_state or returned by observe."""
     for values, validator in ((providers, lambda item: isinstance(item, str) and item in PROVIDERS),
                               (profiles, lambda item: isinstance(item, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}', item)),
                               (source_ids, lambda item: isinstance(item, str) and re.fullmatch(r'[a-f0-9]{64}', item))):
@@ -588,14 +611,15 @@ def project_history(state, *, providers=None, profiles=None, source_ids=None, gr
     for selected_grain in (GRAINS if grain is None else (grain,)):
         buckets[selected_grain] = []
         for item in state['buckets'][selected_grain]:
-            cells = [dict(deepcopy(cell), id=identity) for identity, cell in sorted(item['sources'].items()) if identity in selected]
+            # Validation restricts each cell to two integers and a flat counter map.
+            cells = [dict(cell, id=identity, counts=cell['counts'].copy())
+                     for identity, cell in sorted(item['sources'].items()) if identity in selected]
             if cells:
                 buckets[selected_grain].append({'key': item['key'], 'sources': cells})
     sources = []
     for _, source in sorted(selected.items()):
-        public = deepcopy(source)
-        public['coverage'] = public_coverage(source['coverage'], True)
-        sources.append(public)
+        sources.append(dict(source, counts=source['counts'].copy(),
+                            coverage=public_coverage(source['coverage'], True)))
     return {'contract': 'hermes-observed-history/1', 'schemaVersion': 1, 'readOnly': True,
             'timezone': state['timezone'], 'startedAt': state['startedAt'], 'observedAt': state['observedAt'],
             'generation': state['generation'], 'sources': sources, 'buckets': buckets,
