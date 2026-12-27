@@ -398,12 +398,15 @@ def validate_state(state):
                 raise ValueError('duplicate or unordered buckets')
             previous = bucket['key']
             values = bucket['columns']
-            if not isinstance(values, dict):
-                raise ValueError('bucket columns must be a dict')
-            if version == 1 and not values:
-                raise ValueError('empty v1 bucket columns')
-            if version == 1 and not set(values) <= set(sources):
-                raise ValueError('unknown bucket sources')
+            if version == 2:
+                # Compact buckets store a list of [source_index, cell] pairs.
+                if not isinstance(values, list):
+                    raise ValueError('v2 bucket columns must be a list')
+            else:
+                if not isinstance(values, dict) or not values:
+                    raise ValueError('invalid v1 bucket columns')
+                if not set(values) <= set(sources):
+                    raise ValueError('unknown bucket sources')
             duration = int((ending - beginning).total_seconds())
             for identity, cell in values.items():
                 if version == 2:
