@@ -326,7 +326,7 @@ def load_storage(state):
 def validate_state(state):
     """Strict, bounded persisted-state admission before any overwrite/projection."""
     fields = {'contract', 'schemaVersion', 'profile', 'timezone', 'startedAt', 'observedAt',
-              'snapshotDigest', 'generation', 'sources', 'buckets', 'events', 'coverage'}
+              'snapshotDigest', 'columnDigest', 'generation', 'sources', 'buckets', 'events', 'coverage'}
     # `retired` is absent from journals that never retired an identity, including
     # every journal written before retirement existed.
     for optional in ('transaction', 'retired', 'cloudSeries'):
