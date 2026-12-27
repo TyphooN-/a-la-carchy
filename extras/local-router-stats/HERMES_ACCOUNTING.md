@@ -683,3 +683,26 @@ handshakes actual private file replacements for selected/removed/new/empty/
 malformed/recovered publications. A disconnected disposable metric handler must
 fail this same case. Local live-rate fixtures remain separately accounted proof,
 not history acceptance or current-engine qualification.
+
+## Opt-in compact history
+
+`canonical_feed.py --compact-history` retains the original physical source
+identities and counters. On the next strictly newer observation the writer
+migrates the owned v1 journal to v2. Back up the whole consistent file set
+before deployment. An old writer cannot continue v2. Never remove the flag or
+replace a live journal to roll back code without a checked recovery plan.
+
+The v2 on-disk format binds sorted ID columns. Null is unknown; a measured zero
+keeps its seconds and interval count. Other cells retain all six base counters.
+The accounting projection, per-session deltas, missing/reset detection, retired
+coverage and original calendar retention are unchanged. At more than 1,024
+selected identities, public v1 history preserves IDs from the 512-event tail,
+keeps a missing source where needed to signal partial coverage for each retained
+bucket, and groups the rest by profile and provider. Sum counters after physical
+differencing, never before. Wall time is the maximum across members, not a sum
+of overlapping durations. A folded row represents an aggregate, not a stable
+session selector. Group membership can change. Individual history remains
+available privately. The consumer sees at most 1,024 rows. The private inventory
+is still bounded at 4,096; byte, clock, file, input and process limits are not
+relaxed. These are ceilings, not guaranteed capacity for arbitrary dense inputs.
+The ordinary writer keeps its original 1,024-source admission policy.

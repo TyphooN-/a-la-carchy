@@ -23,7 +23,8 @@ MAX_GAP_SECONDS = 6 * 60 * 60
 # bounded journal) retire: lifetime coverage folds into the private `retired`
 # summary and a later reappearance is a new baseline. Anything still beyond the
 # inventory is refused before any publication.
-MAX_HISTORY_SOURCES = 1024
+MAX_HISTORY_SOURCES = 1024  # unchanged public bound and default writer
+MAX_PRIVATE_SOURCES = 4096  # opt-in v2 only
 MAX_BUCKETS = {'day': 31, 'week': 13, 'month': 12, 'year': 5}
 # Dense retention: each retained identity may hold one cell, measured zero
 # included, in every retained recorded bucket; only per-grain retention prunes.
@@ -159,11 +160,11 @@ def accounting_record(sources, profile):
             'schemaVersion': 1, 'readOnly': True, 'sources': public}
 
 
-def validate_snapshot(snapshot):
+def validate_snapshot(snapshot, *, compact=False):
     exact_keys(snapshot, ('profile', 'record', 'sources'))
     label(snapshot['profile'])
     sources = snapshot['sources']
-    if not isinstance(sources, list) or len(sources) > MAX_HISTORY_SOURCES:
+    if not isinstance(sources, list) or len(sources) > (MAX_PRIVATE_SOURCES if compact else MAX_HISTORY_SOURCES):
         raise ValueError('too many history sources')
     seen, totals = set(), zeros()
     for source in sources:
@@ -264,6 +265,64 @@ def allocated_grains(left, right, zone, status):
     return allocated
 
 
+def pack_cell(cell):
+    # Derive the two redundant totals; calls can increase with zero tokens.
+    counts = cell['counts']
+    result = [cell['coveredSeconds'], cell['intervals']]
+    if counts['total_tokens'] or counts['api_call_count']:
+        result.extend(counts[key] for key in COUNTERS[:6])
+    return result
+
+
+def unpack_cell(values):
+    if not isinstance(values, list) or len(values) not in (2, 8):
+        raise ValueError('invalid packed cell')
+    counts = zeros()
+    if len(values) == 8:
+        for i, key in enumerate(COUNTERS[:6], 2):
+            counts[key] = count(values[i])
+        counts['prompt_tokens'] = count(values[2] + values[4] + values[5])
+        counts['total_tokens'] = count(counts['prompt_tokens'] + values[3])
+        if not counts['total_tokens'] and not counts['api_call_count']:
+            raise ValueError('noncanonical zero cell')
+    return {'counts': counts, 'coveredSeconds': values[0], 'intervals': values[1]}
+
+
+def storage_state(state):
+    """Only disk v2 uses positional columns; source IDs remain lossless and private."""
+    if state['schemaVersion'] == 1:
+        return state
+    ids = sorted(state['sources'])
+    buckets = {grain: [{'key': b['key'], 'columns': [b['sources'].get(i) for i in ids]}
+                       for b in items] for grain, items in state['buckets'].items()}
+    return dict(state, buckets=buckets, columnDigest=digest(ids))
+
+
+def load_storage(state):
+    if not isinstance(state, dict) or state.get('schemaVersion') != 2:
+        return state
+    if not isinstance(state.get('sources'), dict) or len(state['sources']) > MAX_PRIVATE_SOURCES:
+        raise ValueError('invalid private inventory')
+    ids = sorted(state['sources'])
+    if state.get('columnDigest') != digest(ids):
+        raise ValueError('unknown private columns')
+    exact_keys(state.get('buckets'), GRAINS)
+    result = dict(state, buckets={})
+    del result['columnDigest']
+    for grain, items in state['buckets'].items():
+        if not isinstance(items, list) or len(items) > MAX_BUCKETS[grain]:
+            raise ValueError('invalid private calendar')
+        decoded = result['buckets'][grain] = []
+        for item in items:
+            exact_keys(item, ('key', 'columns'))
+            values = item['columns']
+            if not isinstance(values, list) or len(values) != len(ids):
+                raise ValueError('wrong private column count')
+            decoded.append({'key': item['key'], 'sources': {i: cell for i, cell in zip(ids, values)
+                                                           if cell is not None}})
+    return result
+
+
 def validate_state(state):
     """Strict, bounded persisted-state admission before any overwrite/projection."""
     fields = {'contract', 'schemaVersion', 'profile', 'timezone', 'startedAt', 'observedAt',
@@ -274,7 +333,8 @@ def validate_state(state):
         if isinstance(state, dict) and optional in state:
             fields.add(optional)
     exact_keys(state, fields)
-    if state['contract'] != 'hermes-observed-state/1' or type(state['schemaVersion']) is not int or state['schemaVersion'] != 1:
+    version = state['schemaVersion']
+    if type(version) is not int or version not in (1, 2) or state['contract'] != f'hermes-observed-state/{version}':
         raise ValueError('unsupported history state')
     label(state['profile'])
     zone = calendar_zone(state['timezone'])
@@ -283,7 +343,8 @@ def validate_state(state):
         raise ValueError('invalid recording range')
     source_id(state['snapshotDigest'])
     sources = state['sources']
-    if not isinstance(sources, dict) or len(sources) > MAX_HISTORY_SOURCES:
+    limit = MAX_PRIVATE_SOURCES if version == 2 else MAX_HISTORY_SOURCES
+    if not isinstance(sources, dict) or len(sources) > limit:
         raise ValueError('too many persisted sources')
     for identity, source in sources.items():
         validate_source(source, state['profile'], persisted=True)
@@ -339,13 +400,20 @@ def validate_state(state):
                 raise ValueError('unknown bucket sources')
             duration = int((ending - beginning).total_seconds())
             for identity, cell in values.items():
+                if version == 2:
+                    if isinstance(cell, list) and len(cell) == 2:
+                        if not 0 < count(cell[1]) <= count(cell[0]) <= duration:
+                            raise ValueError('invalid sampled coverage')
+                        cells += 1
+                        continue
+                    cell = unpack_cell(cell)
                 exact_keys(cell, ('counts', 'coveredSeconds', 'intervals'))
                 validate_counts(cell['counts'])
                 if not 0 < count(cell['intervals']) <= count(cell['coveredSeconds']) <= duration:
                     raise ValueError('invalid sampled coverage')
                 retained[identity][grain] = add(retained[identity][grain], cell['counts'])
                 cells += 1
-    if cells > MAX_CELLS:
+    if cells > limit * sum(MAX_BUCKETS.values()):
         raise ValueError('too many retained cells')
     for identity, source in sources.items():
         coverage = source['coverage']
@@ -421,7 +489,7 @@ def _validate_envelope(state):
                 source_id(target['preimage'])
             source_id(target['payload'])
     # The compact encoding is ASCII; key order cannot change the byte count.
-    if len(json.dumps(state, separators=(',', ':'), allow_nan=False)) > MAX_STATE_BYTES:
+    if len(json.dumps(storage_state(state), separators=(',', ':'), allow_nan=False)) > MAX_STATE_BYTES:
         raise ValueError('history state byte limit')
 
 
@@ -432,6 +500,8 @@ def prune(state):
     grain's retention is ever evicted to make room for another grain."""
     def drop(grain, bucket):
         for identity, cell in bucket['sources'].items():
+            if state['schemaVersion'] == 2:
+                cell = unpack_cell(cell)
             for coverage in (state['coverage'], state['sources'][identity]['coverage']):
                 coverage['pruned'][grain] = add(coverage['pruned'][grain], cell['counts'])
     for grain in GRAINS:
@@ -476,16 +546,19 @@ def record_event(state, source, status, start, end, delta=None, allocated=()):
                     coverage['unallocated'][grain] = add(coverage['unallocated'][grain], delta)
 
 
-def observe(state, snapshot, *, observed_at, timezone):
+def observe(state, snapshot, *, observed_at, timezone, compact=False):
     """Pure transform. Repeated identical instants are idempotent, not new zeroes."""
     if state is not None:
         validate_state(state)
-    return _observe_validated(state, snapshot, observed_at=observed_at, timezone=timezone)
+    return _observe_validated(state, snapshot, observed_at=observed_at, timezone=timezone, compact=compact)
 
 
-def _observe_validated(state: dict[str, Any] | None, snapshot, *, observed_at, timezone):
+def _observe_validated(state: dict[str, Any] | None, snapshot, *, observed_at, timezone, compact=False):
     """The prior journal was validated at admission; always check the new sample."""
-    validate_snapshot(snapshot)
+    if state is not None and state['schemaVersion'] == 2 and not compact:
+        raise ValueError('compact history must remain enabled')
+    limit = MAX_PRIVATE_SOURCES if compact else MAX_HISTORY_SOURCES
+    validate_snapshot(snapshot, compact=compact)
     now, zone = instant(observed_at), calendar_zone(timezone)
     # Strip optional timestamps and canonicalize source order before digesting,
     # matching validate_state's stable projection without changing source IDs.
@@ -512,11 +585,18 @@ def _observe_validated(state: dict[str, Any] | None, snapshot, *, observed_at, t
     # Each admitted cell contains two integers and one flat counter map.
     # Detach them without deepcopy's memo for every cell in dense history.
     updated: dict[str, Any] = deepcopy({k: v for k, v in state.items() if k not in ('transaction', 'buckets')})
+    if compact:
+        updated.update(schemaVersion=2, contract='hermes-observed-state/2')
     updated['buckets'] = {}
     for grain, buckets in state['buckets'].items():
         updated['buckets'][grain] = []
         for bucket in buckets:
-            cells = {key: dict(cell, counts=cell['counts'].copy()) for key, cell in bucket['sources'].items()}
+            if compact:
+                # New values always replace entire cells, never mutate the old one.
+                cells = {k: v.copy() if state['schemaVersion'] == 2 else pack_cell(v)
+                         for k, v in bucket['sources'].items()}
+            else:
+                cells = {key: dict(cell, counts=cell['counts'].copy()) for key, cell in bucket['sources'].items()}
             updated['buckets'][grain].append({'key': bucket['key'], 'sources': cells})
     before = instant(state['observedAt'])
     seconds = int((now - before).total_seconds())
@@ -564,17 +644,22 @@ def _observe_validated(state: dict[str, Any] | None, snapshot, *, observed_at, t
                 bucket = {'key': end_keys[grain], 'sources': {}}
                 buckets.append(bucket)
                 buckets.sort(key=lambda item: item['key'])
-            cell = bucket['sources'].setdefault(source_id, {'counts': zeros(), 'coveredSeconds': 0, 'intervals': 0})
+            cell = bucket['sources'].get(source_id)
+            if cell is None:
+                cell = {'counts': zeros(), 'coveredSeconds': 0, 'intervals': 0}
+            elif compact:
+                cell = unpack_cell(cell)
             cell['counts'] = add(cell['counts'], delta)
             cell['coveredSeconds'] = count(cell['coveredSeconds'] + seconds)
             cell['intervals'] = count(cell['intervals'] + 1)
+            bucket['sources'][source_id] = pack_cell(cell) if compact else cell
     updated['observedAt'] = timestamp
     updated['snapshotDigest'] = snapshot_digest
     updated['generation'] = count(updated['generation'] + 1)
     prune(updated)
     if len(updated['sources']) > MAX_HISTORY_SOURCES:
         retire(updated)
-        if len(updated['sources']) > MAX_HISTORY_SOURCES:
+        if len(updated['sources']) > limit:
             raise ValueError('retained history source capacity reached')
     return validate_state(updated)
 
@@ -593,6 +678,74 @@ def project_history(state, *, providers=None, profiles=None, source_ids=None, gr
     return _project_validated(state, providers=providers, profiles=profiles, source_ids=source_ids, grain=grain)
 
 
+def public_groups(selected, events, buckets):
+    """Fold *after* physical-source deltas. Event-bearing rows stay attributable.
+
+    At most 512 event IDs, 61 gap witnesses and 17 x 14 owner/provider groups.
+    Never group across either axis or imply that a missing interval is zero.
+    """
+    if len(selected) <= MAX_HISTORY_SOURCES:
+        return selected, {}
+    keep = {event['sourceId'] for event in events if event['sourceId'] in selected}
+    # The existing JS flags a partial total by comparing the number of selected
+    # and measured rows. Preserve at least one missing row for each such bucket,
+    # even if another member of the same provider group has an explicit zero.
+    for grain in GRAINS:
+        for bucket in buckets[grain]:
+            cells = bucket['sources']
+            if keep.issubset(cells):
+                missing = min((i for i in selected if i not in cells), default=None)
+                if missing is not None:
+                    keep.add(missing)
+    public, groups, aliases = {}, {}, {}
+    for identity, source in selected.items():
+        if identity in keep:
+            public[identity] = source
+        else:
+            scope = (source['profile'], source['provider'])
+            groups.setdefault(scope, []).append(source)
+    if len(public) + len(groups) > MAX_HISTORY_SOURCES:
+        raise ValueError('public history group limit')
+    for scope, members in groups.items():
+        identity = digest(['hermes-observed-group/1', *scope])
+        if identity in selected or identity in public:
+            raise ValueError('group identity collision')
+        counts = zeros()
+        for member in members:
+            aliases[member['id']] = identity
+            if member['present']:
+                counts = add(counts, member['counts'])
+        public[identity] = dict(members[0], id=identity, counts=counts,
+                                present=any(s['present'] for s in members),
+                                firstObservedAt=min(s['firstObservedAt'] for s in members),
+                                lastObservedAt=max(s['lastObservedAt'] for s in members),
+                                baselineAt=max(s['baselineAt'] for s in members),
+                                coverage=aggregate_coverage(s['coverage'] for s in members))
+    return public, aliases
+
+
+def public_cells(item, selected, aliases, compact):
+    result = {}
+    for identity, value in item['sources'].items():
+        if identity not in selected:
+            continue
+        target = aliases.get(identity, identity)
+        if compact:
+            cell = unpack_cell(value)
+        else:
+            cell = dict(value, counts=value['counts'].copy())
+        if target not in result:
+            result[target] = dict(cell, id=target)
+        else:
+            merged = result[target]
+            merged['counts'] = add(merged['counts'], cell['counts'])
+            # The calendar consumer uses per-provider maxima, not a sum of
+            # overlapping wall-clock time or an inferred union of intervals.
+            for key in ('coveredSeconds', 'intervals'):
+                merged[key] = max(merged[key], cell[key])
+    return [result[key] for key in sorted(result)]
+
+
 def _project_validated(state, *, providers=None, profiles=None, source_ids=None, grain=None):
     """Project a state just admitted by validate_state or returned by observe."""
     for values, validator in ((providers, lambda item: isinstance(item, str) and item in PROVIDERS),
@@ -607,17 +760,16 @@ def _project_validated(state, *, providers=None, profiles=None, source_ids=None,
                 if (providers is None or source['provider'] in providers) and
                    (profiles is None or source['profile'] in profiles) and
                    (source_ids is None or identity in source_ids)}
+    public, aliases = public_groups(selected, state['events'], state['buckets'])
     buckets = {}
     for selected_grain in (GRAINS if grain is None else (grain,)):
         buckets[selected_grain] = []
         for item in state['buckets'][selected_grain]:
-            # Validation restricts each cell to two integers and a flat counter map.
-            cells = [dict(cell, id=identity, counts=cell['counts'].copy())
-                     for identity, cell in sorted(item['sources'].items()) if identity in selected]
+            cells = public_cells(item, selected, aliases, state['schemaVersion'] == 2)
             if cells:
                 buckets[selected_grain].append({'key': item['key'], 'sources': cells})
     sources = []
-    for _, source in sorted(selected.items()):
+    for _, source in sorted(public.items()):
         sources.append(dict(source, counts=source['counts'].copy(),
                             coverage=public_coverage(source['coverage'], True)))
     return {'contract': 'hermes-observed-history/1', 'schemaVersion': 1, 'readOnly': True,

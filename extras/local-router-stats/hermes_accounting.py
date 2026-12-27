@@ -355,6 +355,7 @@ def read_history_state(history, path):
     if preimage is None:
         return None, None
     state = json.loads(read_bytes(path, limit=history.MAX_STATE_BYTES), object_pairs_hook=unique_object)
+    state = history.load_storage(state)
     history.validate_state(state)
     if 'transaction' not in state or fingerprint(path) != preimage:
         raise ValueError('invalid or changing durable history journal')
@@ -437,8 +438,9 @@ def _commit_history(history, paths, state, preimage, updated):
         key: {'path': str(paths[key]), 'preimage': preimage_digest(fingerprint(paths[key])),
               'payload': digest} for key, digest in digests.items()}}
     history._validate_envelope(updated)
-    publish(updated, paths['state'], expected=preimage)
-    if preimage_digest(fingerprint(paths['state'])) != hashlib.sha256(payload_bytes(updated)).hexdigest():
+    stored = history.storage_state(updated)
+    publish(stored, paths['state'], expected=preimage)
+    if preimage_digest(fingerprint(paths['state'])) != hashlib.sha256(payload_bytes(stored)).hexdigest():
         raise ValueError('state commit readback differs')
     # Transaction metadata is private; the validated exports have not changed.
     _publish_exports(updated, paths, records)

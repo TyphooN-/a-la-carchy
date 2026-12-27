@@ -360,7 +360,13 @@ def feed_lock(path, adapter):
 def run(args):
     limit = source_limit(args)
     adapter = adapter_module()
+    # adapter_module loads a new, unshared adapter per invocation. All three
+    # admission passes (DB, cross-profile dedup and canonical readback) agree.
+    compact = getattr(args, 'compact_history', False)
+    if compact:
+        adapter.MAX_HISTORY_SOURCES = adapter.MAX_SOURCES
     history = adapter.history_module()
+
     history.label(args.profile)
     history.calendar_zone(args.timezone)
     if args.observed_at is not None: history.instant(args.observed_at)
@@ -411,7 +417,7 @@ def run(args):
         # All semantic input/history checks run before canonical publication.
         expected_snapshot = adapter.canonical_snapshot(rows,args.profile)
         updated = history._observe_validated(state, expected_snapshot, observed_at=observed_at,
-                                             timezone=args.timezone)
+                                             timezone=args.timezone, compact=compact)
         if adapter.fingerprint(args.history_state) != state_preimage:
             raise ValueError('history changed during acquisition')
         record = {'contract':'hermes-session-model-usage/1', 'counterSemantics':'hermes-canonical/1',
@@ -499,6 +505,7 @@ def main(argv=None):
     parser.add_argument('--history-state', type=Path, required=True)
     parser.add_argument('--history-output', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--compact-history', action='store_true', help='opt in to private v2 and bounded public groups')
     parser.add_argument('--observed-at', help='optional explicit RFC3339 instant; otherwise UTC observation clock')
     parser.add_argument('--max-source-bytes', type=byte_count, default=MAX_DB_BYTES,
                         help=f'explicit opt-in main SQLite file byte ceiling (default 1 GiB, '
