@@ -338,6 +338,16 @@ class JointTests(unittest.TestCase):
         self.cli(*FLAGS,expected=2)
         self.assertEqual(self.saved(),original)
 
+    def test_only_shared_mode_reads_past_1024_sources(self):
+        # publish() writes three sources besides the extra rows.
+        for rows,flags,code in ((1021,(),0),(1022,(),2),(1022,FLAGS,0),(4093,FLAGS,0),(4094,FLAGS,2)):
+            with self.subTest(sources=rows+3,shared=bool(flags)):
+                for path in (self.state,self.output):
+                    path.unlink(missing_ok=True)
+                self.rows = rows
+                self.publish(); self.cli(*flags,expected=code)
+                self.assertEqual(self.state.exists(),code == 0)
+
     def test_reject_invalid_journal_and_mixed_mode(self):
         self.publish(); self.cli(*FLAGS); self.pair(1,2)
         raw = json.loads(self.state.read_bytes())
