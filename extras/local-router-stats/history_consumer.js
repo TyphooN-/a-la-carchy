@@ -94,8 +94,18 @@ function uniqueJson(text) {
         }
     }
 }
-function validateHistory(data) {
-    shape(data,['contract','schemaVersion','readOnly','timezone','startedAt','observedAt','generation','sources','buckets','events','coverage']);
+function cloudSeriesMatches(data, expected) {
+    if (data === null || typeof data !== 'object' || Array.isArray(data)) return false;
+    var bound = Object.prototype.hasOwnProperty.call(data, 'cloudSeries');
+    return expected === undefined ? !bound
+        : bound && typeof expected === 'string' && expected.length === 64
+          && /^[a-f0-9]{64}$/.test(expected) && data.cloudSeries === expected;
+}
+function validateHistory(data, expectedSeries) {
+    requireHistory(cloudSeriesMatches(data, expectedSeries));
+    var keys = ['contract','schemaVersion','readOnly','timezone','startedAt','observedAt','generation','sources','buckets','events','coverage'];
+    if (expectedSeries !== undefined) keys.push('cloudSeries');
+    shape(data,keys);
     requireHistory(data.contract==='hermes-observed-history/1' && data.schemaVersion===1 && data.readOnly===true);
     requireHistory(typeof data.timezone==='string' && data.timezone.length<=128 && /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/.test(data.timezone)
                    && ['localtime','posixrules'].indexOf(data.timezone)<0 && !/^(posix|right)\//.test(data.timezone));
@@ -190,12 +200,12 @@ function validateHistory(data) {
         }
     }
 }
-function parseHistory(content) {
+function parseHistory(content, expectedSeries) {
     var bad={state:'malformed',summaries:[],bars:[],maximum:0,help:'Unsupported or malformed private history; no totals inferred.'};
     try {
         requireHistory(typeof content==='string' && content.length>0 && content.length<=historyByteLimit);
         requireHistory(unescape(encodeURIComponent(content)).length<=historyByteLimit);
-        uniqueJson(content);var data=JSON.parse(content);validateHistory(data);
+        uniqueJson(content);var data=JSON.parse(content);validateHistory(data, expectedSeries);
         var summaries=[],bars=[],maximum=0,coverageHelp=[];
         for (var g=0;g<grains.length;g++) {
             var buckets=data.buckets[grains[g]],latest=buckets[buckets.length-1],value=null;
@@ -355,8 +365,11 @@ function addKnown(sum, cell) {
         if (cell[name] !== undefined && cell[name] !== null) sum[name] = sum[name] === null ? cell[name] : plus(sum[name],cell[name]);
     }
 }
-function validateRollup(data) {
-    shape(data,['contract','schemaVersion','readOnly','timezone','today','cloudFeed','sources','days','observedAt','validUntil']);
+function validateRollup(data, expectedSeries) {
+    requireHistory(cloudSeriesMatches(data, expectedSeries));
+    var fields = ['contract','schemaVersion','readOnly','timezone','today','cloudFeed','sources','days','observedAt','validUntil'];
+    if (expectedSeries !== undefined) fields.push('cloudSeries');
+    shape(data,fields);
     requireHistory(data.contract === 'omarchy-unified-token-rollup/1' && data.schemaVersion === 1 && data.readOnly === true);
     requireHistory(typeof data.timezone === 'string' && data.timezone.length <= 128 && /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/.test(data.timezone));
     calendar(data.today,'day');
@@ -418,12 +431,12 @@ function validateRollup(data) {
         requireHistory(day.coverage.partial === (local === null || local.partial || (cover !== null ? cover.partial : cloudCount > 0)));
     }
 }
-function parseRollup(content) {
+function parseRollup(content, expectedSeries) {
     var bad = {state:'malformed',summaries:[],bars:[],maximum:0,help:'Unsupported or malformed private history; no totals inferred.'};
     try {
         requireHistory(typeof content === 'string' && content.length > 0 && content.length <= 4194304);
         uniqueJson(content);
-        var data = JSON.parse(content); validateRollup(data);
+        var data = JSON.parse(content); validateRollup(data, expectedSeries);
         var sources = [], byKind = Object.create(null), cloudDaily = Object.create(null), today = data.today;
         for (var i = 0; i < data.sources.length; i++) {
             var s = data.sources[i];

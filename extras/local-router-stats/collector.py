@@ -802,8 +802,54 @@ def checked_rollup_aggregates(record):
     return record
 
 
+CLOUD_TABLE_SQL = '''CREATE TABLE IF NOT EXISTS cloud_daily (
+    day TEXT NOT NULL, provider TEXT NOT NULL, timezone TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL,
+    cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL,
+    reasoning_tokens INTEGER NOT NULL, api_call_count INTEGER NOT NULL,
+    covered_seconds INTEGER NOT NULL, PRIMARY KEY(day, provider));'''
+
+
+class CloudEpochError(ValueError):
+    """Refuse a mismatched separate Cloud projection without replacing its roll-up."""
+
+
+def open_cloud_store(path, history_path, output_path, started, cloud_series=None):
+    # The caller holds the existing Local collector lock. The separate store
+    # never commits Local writes in the same transaction as Cloud retention.
+    binding = (str(history_path.resolve()), str(output_path.resolve()), started)
+    if cloud_series is not None:
+        binding += (cloud_series,)
+    db = sqlite3.connect(path, timeout=1)
+    try:
+        db.execute('PRAGMA synchronous=FULL')
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            schema = set(db.execute("SELECT type,name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'"))
+            if not schema:
+                db.execute(CLOUD_TABLE_SQL)
+                columns = 'history TEXT NOT NULL, output TEXT NOT NULL, started TEXT NOT NULL'
+                if cloud_series is not None:
+                    columns += ', series TEXT NOT NULL'
+                db.execute('CREATE TABLE cloud_epoch (' + columns + ')')
+                db.execute('INSERT INTO cloud_epoch VALUES (' + ','.join('?' for _ in binding) + ')', binding)
+            elif (schema != {('table', 'cloud_daily'), ('table', 'cloud_epoch')}
+                  or [row[1] for row in db.execute('PRAGMA table_info(cloud_epoch)')]
+                     != (['history', 'output', 'started'] + (['series'] if cloud_series is not None else []))
+                  or db.execute('SELECT * FROM cloud_epoch LIMIT 2').fetchall() != [binding]):
+                raise CloudEpochError('separate Cloud store association changed')
+    except BaseException:
+        db.close()
+        raise
+    return db
+
+
+def rollup_cutoff(now):
+    return str(local_date(now) - dt.timedelta(days=ROLLUP_RETENTION_DAYS - 1))
+
+
 class Ledger:
-    def __init__(self, path):
+    def __init__(self, path, *, cloud_db=None, cloud_epoch=None, cloud_series=None):
         self.db = sqlite3.connect(path, timeout=5)
         self.db.execute('PRAGMA journal_mode=WAL')
         self.db.execute('PRAGMA synchronous=FULL')
@@ -816,13 +862,10 @@ class Ledger:
                 output INTEGER NOT NULL, PRIMARY KEY(day, model));
             CREATE TABLE IF NOT EXISTS coverage (day TEXT PRIMARY KEY, first REAL NOT NULL, last REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS uptime (day TEXT PRIMARY KEY, first REAL NOT NULL, last REAL NOT NULL, gap REAL NOT NULL);
-            CREATE TABLE IF NOT EXISTS cloud_daily (
-                day TEXT NOT NULL, provider TEXT NOT NULL, timezone TEXT NOT NULL,
-                input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL,
-                cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL,
-                reasoning_tokens INTEGER NOT NULL, api_call_count INTEGER NOT NULL,
-                covered_seconds INTEGER NOT NULL, PRIMARY KEY(day, provider));
-        ''')
+        ''' + CLOUD_TABLE_SQL)
+        self.cloud_db = self.db if cloud_db is None else cloud_db
+        self.cloud_epoch = cloud_epoch
+        self.cloud_series = cloud_series
         self.beat = None
 
     def observe(self, model, epoch, values, now, boundary_gap=25):
@@ -931,9 +974,10 @@ class Ledger:
         return record
 
     def prune_rollup(self, now):
-        cutoff = str(local_date(now) - dt.timedelta(days=ROLLUP_RETENTION_DAYS - 1))
+        cutoff = rollup_cutoff(now)
         self.db.execute('DELETE FROM uptime WHERE day < ?', (cutoff,))
-        self.db.execute('DELETE FROM cloud_daily WHERE day < ?', (cutoff,))
+        if self.cloud_db is self.db:
+            self.db.execute('DELETE FROM cloud_daily WHERE day < ?', (cutoff,))
 
     def heartbeat(self, now):
         """Collector liveness by day: an outage reads as partial, an idle router as measured zero."""
@@ -962,27 +1006,36 @@ class Ledger:
         and each retained day remains a lower bound after a source reset.
         """
         zone, observed_at, days = cloud_days(history)
+        if (history.get('cloudSeries') != self.cloud_series
+                or ('cloudSeries' in history) != (self.cloud_series is not None)):
+            raise CloudEpochError('Cloud projection association changed')
+        if self.cloud_epoch is not None and (history.get('startedAt') != self.cloud_epoch
+                                             or self.cloud_epoch > history['observedAt']):
+            raise CloudEpochError('Cloud projection start changed')
         latest = str(dt.datetime.fromtimestamp(now + CLOCK_SLACK, named_zone(zone)).date())
         if observed_at > now + CLOCK_SLACK or any(day > latest for day in days):
             return {'state': 'future'}
         if not zones_agree(zone, now):
             return {'state': 'misaligned', 'timezone': zone}
         feed = {'state': 'admitted', 'timezone': zone, 'observedAt': utc_stamp(observed_at)}
-        with self.db:
-            self.db.execute('BEGIN IMMEDIATE')
-            self.prune_rollup(now)
+        with self.cloud_db:
+            self.cloud_db.execute('BEGIN IMMEDIATE')
+            if self.cloud_db is self.db:
+                self.prune_rollup(now)
+            else:
+                self.cloud_db.execute('DELETE FROM cloud_daily WHERE day < ?', (rollup_cutoff(now),))
             for day, rows in days.items():
                 for provider, row in rows.items():
-                    old = self.db.execute('SELECT timezone,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,covered_seconds,api_call_count '
+                    old = self.cloud_db.execute('SELECT timezone,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,covered_seconds,api_call_count '
                                           'FROM cloud_daily WHERE day=? AND provider=?', (day, provider)).fetchone()
                     covered, api_calls = row['covered'], row['api_call_count']
                     if old and old[0] == zone:
                         covered, api_calls = max(covered, old[5]), max(api_calls, old[6])
                         if sum(old[1:5]) > sum(row[field] for field in CLOUD_COUNTS[:4]):
-                            self.db.execute('UPDATE cloud_daily SET covered_seconds=?,api_call_count=? WHERE day=? AND provider=?',
+                            self.cloud_db.execute('UPDATE cloud_daily SET covered_seconds=?,api_call_count=? WHERE day=? AND provider=?',
                                             (covered, api_calls, day, provider))
                             continue
-                    self.db.execute('INSERT OR REPLACE INTO cloud_daily VALUES (?,?,?,?,?,?,?,?,?,?)',
+                    self.cloud_db.execute('INSERT OR REPLACE INTO cloud_daily VALUES (?,?,?,?,?,?,?,?,?,?)',
                                     (day, provider, zone,
                                      *(api_calls if field == 'api_call_count' else row[field] for field in CLOUD_COUNTS), covered))
             # Validate the prospective combined view before committing retained
@@ -1000,7 +1053,7 @@ class Ledger:
         for day, model, inp, out in self.db.execute('SELECT day,model,input,output FROM daily WHERE day BETWEEN ? AND ? AND input+output>0 ORDER BY day,model', window):
             models.setdefault(day, {})[model] = {'input_tokens': inp, 'output_tokens': out, 'total_tokens': inp + out}
         names = ('provider', 'timezone', *CLOUD_COUNTS, 'covered')
-        for day, *row in self.db.execute('SELECT day,provider,timezone,' + ','.join(CLOUD_COUNTS) + ',covered_seconds FROM cloud_daily '
+        for day, *row in self.cloud_db.execute('SELECT day,provider,timezone,' + ','.join(CLOUD_COUNTS) + ',covered_seconds FROM cloud_daily '
                                          'WHERE day BETWEEN ? AND ? ORDER BY day,provider', window):
             row = dict(zip(names, row))
             zone = row['timezone']
@@ -1049,6 +1102,7 @@ class Ledger:
             identity = json.dumps([ROLLUP_CONTRACT, kind, provider], separators=(',', ':'))
             return {'id': hashlib.sha256(identity.encode()).hexdigest(), 'kind': kind, 'provider': provider}
         return checked_rollup_aggregates({'contract': ROLLUP_CONTRACT, 'schemaVersion': 1, 'readOnly': True,
+                **({'cloudSeries': self.cloud_series} if self.cloud_series is not None else {}),
                 'timezone': next((zone for zone, agreed in sorted(zones.items()) if agreed), host_zone_label()),
                 'today': str(today), 'cloudFeed': feed,
                 'sources': [source('cloud', provider) for provider in providers] + [source('local', 'local')],
@@ -1078,6 +1132,11 @@ class RollupPublisher:
             return
         try:
             feed = self.ledger.merge_cloud(read_history(self.history), now)
+        except CloudEpochError:
+            # Let the last-good roll-up age rather than renewing it against a
+            # different projection. The main loop still publishes Local.
+            self.stamp, self.feed = None, {'state': 'unusable'}
+            raise
         except (ValueError, OSError, RecursionError, TypeError, sqlite3.Error):
             # Keep retained days, publish Local, and retry this same projection.
             # A transient read/transaction failure must not consume its stamp.
@@ -1380,7 +1439,11 @@ class PublicationAliasError(ValueError):
     """An output or its deterministic temporary aliases an input or state path."""
 
 
-def validate_publication_paths(state_dir, output, rollup_output, history_input):
+def sqlite_members(path):
+    return [path, *(path.with_name(path.name + suffix) for suffix in ('-wal', '-shm', '-journal'))]
+
+
+def validate_publication_paths(state_dir, output, rollup_output, history_input, *, cloud_store=None, archive=()):
     """Reserve names and existing inodes before any mkdir, lock, read or SQLite open.
 
     This is an admission-time alias check, not a filesystem compare-and-swap
@@ -1388,9 +1451,7 @@ def validate_publication_paths(state_dir, output, rollup_output, history_input):
     """
     state_dir = Path(state_dir)
     ledger = state_dir/'tokens.sqlite3'
-    protected = [ledger, *(ledger.with_name(ledger.name + suffix)
-                            for suffix in ('-wal', '-shm', '-journal')),
-                 state_dir/'collector.lock', Path(history_input)]
+    protected = [*sqlite_members(ledger), state_dir/'collector.lock', Path(history_input), *archive]
 
     def keys(path):
         path = Path(path)
@@ -1403,12 +1464,35 @@ def validate_publication_paths(state_dir, output, rollup_output, history_input):
             identity = (info.st_dev, info.st_ino)
         return canonical, identity
 
+    if archive:
+        archived = [keys(path) for path in archive]
+        for path in (history_input, rollup_output):
+            name, identity = keys(path)
+            if any(name == a or (identity is not None and identity == i) for a, i in archived):
+                raise CloudEpochError('--cloud-epoch requires separate history and roll-up paths')
+
     names, identities = set(), set()
     for path in protected:
         canonical, identity = keys(path)
         names.add(canonical)
         if identity is not None:
             identities.add(identity)
+    if cloud_store is not None:
+        for path in sqlite_members(cloud_store):
+            canonical, identity = keys(path)
+            if canonical in names or (identity is not None and identity in identities):
+                raise PublicationAliasError('publication path aliases protected storage')
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                        or info.st_nlink != 1 or info.st_mode & 0o077):
+                    raise CloudEpochError('unsafe separate Cloud storage member')
+            names.add(canonical)
+            if identity is not None:
+                identities.add(identity)
     for output_path in (output, rollup_output):
         if output_path is None:
             continue
@@ -1423,6 +1507,9 @@ def validate_publication_paths(state_dir, output, rollup_output, history_input):
 
 def main():
     state_home = Path(os.environ.get('XDG_STATE_HOME') or Path.home()/'.local/state')
+    history_default = state_home/'omarchy/hermes-token-accounting/history.json'
+    local_default = state_home/'omarchy/local-router/agents/local.json'
+    rollup_default = local_default.with_name('unified_daily.json')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--state-dir', type=Path, default=state_home/'omarchy/local-router')
     parser.add_argument('--output', type=Path)
@@ -1431,16 +1518,34 @@ def main():
     parser.add_argument('--render-only', action='store_true', help='No network or service inspection; export stored history')
     parser.add_argument('--interval', type=int, default=5)
     parser.add_argument('--rollup-output', type=Path, help='Unified dated Cloud + Local roll-up; --publish writes unified_daily.json beside local.json')
-    parser.add_argument('--hermes-history', type=Path, default=state_home/'omarchy/hermes-token-accounting/history.json',
+    parser.add_argument('--hermes-history', type=Path, default=history_default,
                         help='Hermes observed-history projection supplying dated Cloud days (read only)')
+    parser.add_argument('--cloud-epoch', help='Expected successor history startedAt in UTC; retain Cloud separately under --state-dir')
+    parser.add_argument('--expected-cloud-series', help='Require the bound successor projection and retain Cloud separately')
     args = parser.parse_args()
     if not 2 <= args.interval <= 3600:
         parser.error('interval must be between 2 and 3600 seconds')
+    cloud_store, archive = None, ()
+    if args.expected_cloud_series is not None:
+        if args.cloud_epoch is None or not SOURCE_ID.fullmatch(args.expected_cloud_series):
+            parser.error('--expected-cloud-series requires --cloud-epoch and a lowercase SHA-256 binding')
+    if args.cloud_epoch is not None:
+        if not args.rollup_output:
+            parser.error('--cloud-epoch requires separate history and roll-up paths')
+        try:
+            if not args.cloud_epoch.isascii() or not HISTORY_INSTANT.fullmatch(args.cloud_epoch):
+                raise ValueError('expected an exact UTC timestamp')
+            dt.datetime.strptime(args.cloud_epoch, '%Y-%m-%dT%H:%M:%SZ')
+        except ValueError:
+            parser.error('--cloud-epoch must be an exact UTC timestamp')
+        cloud_store = args.state_dir/('cloud-' + args.cloud_epoch.replace(':', '') + '.sqlite3')
+        archive = (*(history_default.with_name(n) for n in ('canonical.json', 'state.json', 'history.json', 'usage.json')),
+                   rollup_default, publication_temporary(rollup_default))
     if args.publish:
         if args.output:
             parser.error('--publish and --output are mutually exclusive')
-        args.output = state_home/'omarchy/local-router/agents/local.json'
-        args.rollup_output = args.rollup_output or args.output.with_name('unified_daily.json')
+        args.output = local_default
+        args.rollup_output = args.rollup_output or rollup_default
     elif args.output and args.output.resolve().parent == (state_home/'omarchy/agents/usage').resolve():
         # The stock Agents widget treats every record there as syncable.
         parser.error('refusing to publish into the native Agents usage directory')
@@ -1448,7 +1553,10 @@ def main():
         if args.rollup_output.resolve().parent == (state_home/'omarchy/agents/usage').resolve():
             parser.error('refusing to publish into the native Agents usage directory')
     try:
-        validate_publication_paths(args.state_dir, args.output, args.rollup_output, args.hermes_history)
+        validate_publication_paths(args.state_dir, args.output, args.rollup_output, args.hermes_history,
+                                   cloud_store=cloud_store, archive=archive)
+    except CloudEpochError as exc:
+        parser.error(str(exc))
     except PublicationAliasError:
         parser.error('publication path aliases protected storage')
     except (OSError, RuntimeError, ValueError):
@@ -1465,14 +1573,21 @@ def main():
         lock.close()
         parser.exit(1, 'Another local-router collector owns this state directory.\n')
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    ledger = Ledger(args.state_dir/'tokens.sqlite3')
     published = None
     publication_failure = None
     sampler = LiveSampler()
-    rollup = None
-    if args.rollup_output:
-        rollup = RollupPublisher(ledger, args.hermes_history, args.rollup_output, collecting=not args.render_only)
+    ledger, cloud_db, rollup = None, None, None
     try:
+        if cloud_store is not None:
+            try:
+                cloud_db = open_cloud_store(cloud_store, args.hermes_history, args.rollup_output, args.cloud_epoch,
+                                            args.expected_cloud_series)
+            except (OSError, sqlite3.Error, CloudEpochError):
+                parser.exit(2, 'Cannot admit separate Cloud store.\n')
+        ledger = Ledger(args.state_dir/'tokens.sqlite3', cloud_db=cloud_db, cloud_epoch=args.cloud_epoch,
+                        cloud_series=args.expected_cloud_series)
+        if args.rollup_output:
+            rollup = RollupPublisher(ledger, args.hermes_history, args.rollup_output, collecting=not args.render_only)
         while True:
             now = time.time()
             status = 'Activation pending · not collecting'
@@ -1507,7 +1622,10 @@ def main():
                 break
             time.sleep(args.interval)
     finally:
-        ledger.db.close()
+        if ledger is not None:
+            ledger.db.close()
+        if cloud_db is not None:
+            cloud_db.close()
         lock.close()
 
 

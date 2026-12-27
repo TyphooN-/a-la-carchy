@@ -329,10 +329,12 @@ def validate_state(state):
               'snapshotDigest', 'generation', 'sources', 'buckets', 'events', 'coverage'}
     # `retired` is absent from journals that never retired an identity, including
     # every journal written before retirement existed.
-    for optional in ('transaction', 'retired'):
+    for optional in ('transaction', 'retired', 'cloudSeries'):
         if isinstance(state, dict) and optional in state:
             fields.add(optional)
     exact_keys(state, fields)
+    if 'cloudSeries' in state:
+        source_id(state['cloudSeries'])
     version = state['schemaVersion']
     if type(version) is not int or version not in (1, 2) or state['contract'] != f'hermes-observed-state/{version}':
         raise ValueError('unsupported history state')
@@ -546,19 +548,24 @@ def record_event(state, source, status, start, end, delta=None, allocated=()):
                     coverage['unallocated'][grain] = add(coverage['unallocated'][grain], delta)
 
 
-def observe(state, snapshot, *, observed_at, timezone, compact=False):
+def observe(state, snapshot, *, observed_at, timezone, cloud_series=None, compact=False):
     """Pure transform. Repeated identical instants are idempotent, not new zeroes."""
     if state is not None:
         validate_state(state)
-    return _observe_validated(state, snapshot, observed_at=observed_at, timezone=timezone, compact=compact)
+    return _observe_validated(state, snapshot, observed_at=observed_at, timezone=timezone,
+                              cloud_series=cloud_series, compact=compact)
 
 
-def _observe_validated(state: dict[str, Any] | None, snapshot, *, observed_at, timezone, compact=False):
+def _observe_validated(state: dict[str, Any] | None, snapshot, *, observed_at, timezone, cloud_series=None, compact=False):
     """The prior journal was validated at admission; always check the new sample."""
     if state is not None and state['schemaVersion'] == 2 and not compact:
         raise ValueError('compact history must remain enabled')
     limit = MAX_PRIVATE_SOURCES if compact else MAX_HISTORY_SOURCES
     validate_snapshot(snapshot, compact=compact)
+    if cloud_series is not None:
+        source_id(cloud_series)
+    if state is not None and state.get('cloudSeries') != cloud_series:
+        raise ValueError('Cloud series association changed')
     now, zone = instant(observed_at), calendar_zone(timezone)
     # Strip optional timestamps and canonicalize source order before digesting,
     # matching validate_state's stable projection without changing source IDs.
@@ -574,6 +581,8 @@ def _observe_validated(state: dict[str, Any] | None, snapshot, *, observed_at, t
                  'startedAt': timestamp, 'observedAt': timestamp, 'snapshotDigest': snapshot_digest,
                  'generation': 0, 'sources': {}, 'buckets': {grain: [] for grain in GRAINS},
                  'events': [], 'coverage': empty_coverage()}
+        if cloud_series is not None:
+            state['cloudSeries'] = cloud_series
     else:
         if timezone != state['timezone'] or snapshot['profile'] != state['profile']:
             raise ValueError('history timezone and profile are immutable')
@@ -602,22 +611,22 @@ def _observe_validated(state: dict[str, Any] | None, snapshot, *, observed_at, t
     seconds = int((now - before).total_seconds())
     end_keys = bucket_keys(now, zone)
     present = {source['id'] for source in snapshot['sources']}
-    for source_id, source in updated['sources'].items():
-        if source['present'] and source_id not in present:
+    for identity, source in updated['sources'].items():
+        if source['present'] and identity not in present:
             source['present'] = False
             record_event(updated, source, 'missing', stamp(before), timestamp)
     for current in snapshot['sources']:
-        source_id = current['id']
-        old = state['sources'].get(source_id)
+        identity = current['id']
+        old = state['sources'].get(identity)
         if old is not None and (not isinstance(old, dict) or
                                 (old['profile'], old['provider']) != (current['profile'], current['provider'])):
             raise ValueError('history source provenance changed')
         current = {key: value for key, value in current.items() if key not in ('firstSeen', 'lastSeen')}
-        source = updated['sources'].get(source_id)
+        source = updated['sources'].get(identity)
         if source is None:
             source = dict(current, firstObservedAt=timestamp, baselineAt=timestamp, coverage=empty_coverage())
         source.update(counts=deepcopy(current['counts']), present=True, lastObservedAt=timestamp)
-        updated['sources'][source_id] = source
+        updated['sources'][identity] = source
         # Same-day dating is disabled: allocating cumulative counters to
         # dated buckets in a fresh state causes coverage inconsistencies.
         # All first-observed sources baseline; the calendar shows correct
@@ -644,7 +653,7 @@ def _observe_validated(state: dict[str, Any] | None, snapshot, *, observed_at, t
                 bucket = {'key': end_keys[grain], 'sources': {}}
                 buckets.append(bucket)
                 buckets.sort(key=lambda item: item['key'])
-            cell = bucket['sources'].get(source_id)
+            cell = bucket['sources'].get(identity)
             if cell is None:
                 cell = {'counts': zeros(), 'coveredSeconds': 0, 'intervals': 0}
             elif compact:
@@ -652,7 +661,7 @@ def _observe_validated(state: dict[str, Any] | None, snapshot, *, observed_at, t
             cell['counts'] = add(cell['counts'], delta)
             cell['coveredSeconds'] = count(cell['coveredSeconds'] + seconds)
             cell['intervals'] = count(cell['intervals'] + 1)
-            bucket['sources'][source_id] = pack_cell(cell) if compact else cell
+            bucket['sources'][identity] = pack_cell(cell) if compact else cell
     updated['observedAt'] = timestamp
     updated['snapshotDigest'] = snapshot_digest
     updated['generation'] = count(updated['generation'] + 1)
@@ -773,6 +782,7 @@ def _project_validated(state, *, providers=None, profiles=None, source_ids=None,
         sources.append(dict(source, counts=source['counts'].copy(),
                             coverage=public_coverage(source['coverage'], True)))
     return {'contract': 'hermes-observed-history/1', 'schemaVersion': 1, 'readOnly': True,
+            **({'cloudSeries': state['cloudSeries']} if 'cloudSeries' in state else {}),
             'timezone': state['timezone'], 'startedAt': state['startedAt'], 'observedAt': state['observedAt'],
             'generation': state['generation'], 'sources': sources, 'buckets': buckets,
             'events': [deepcopy(event) for event in state['events'] if event['sourceId'] in selected],

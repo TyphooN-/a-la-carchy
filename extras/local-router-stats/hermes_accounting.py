@@ -39,9 +39,7 @@ CLOUD_HOSTS = {
     'anthropic': ('api.anthropic.com',), 'openrouter': ('openrouter.ai',),
     'google': ('generativelanguage.googleapis.com',), 'gemini': ('generativelanguage.googleapis.com',),
     'groq': ('api.groq.com',), 'deepseek': ('api.deepseek.com',),
-    'nous': ('inference-api.nousresearch.com',),
-    # Hermes sends Grok sign-ins through the CLI proxy; API keys stay on api.x.ai.
-    'xai': ('api.x.ai', 'cli-chat-proxy.grok.com'),
+    'nous': ('inference-api.nousresearch.com',), 'xai': ('api.x.ai',),
     'mistral': ('api.mistral.ai',), 'cerebras': ('api.cerebras.ai',),
     'together': ('api.together.xyz',), 'fireworks': ('api.fireworks.ai',),
 }
@@ -368,8 +366,10 @@ def export_records(history, state):
 
 
 def _exports_from_validated(history, state):
-    return {'accounting': history.accounting_record(state['sources'].values(), state['profile']),
-            'history': history._project_validated(state)}
+    accounting = history.accounting_record(state['sources'].values(), state['profile'])
+    if 'cloudSeries' in state:
+        accounting['cloudSeries'] = state['cloudSeries']
+    return {'accounting': accounting, 'history': history._project_validated(state)}
 
 
 def recover_exports(history, state, paths):
@@ -398,18 +398,20 @@ def _publish_exports(state, paths, records):
             raise ValueError('publication readback differs; journal retained')
 
 
-def recover_history(*, state_path, history_output, output):
+def recover_history(*, state_path, history_output, output, cloud_series=None):
     """Idempotently replay the last committed exports, without a new sample."""
     history = history_module()
     with history_lock(state_path, history_output, output) as paths:
         state, _ = read_history_state(history, paths['state'])
         if state is None:
             raise ValueError('no owned history journal to recover')
+        if state.get('cloudSeries') != cloud_series:
+            raise ValueError('Cloud series association changed')
         recover_exports(history, state, paths)
         return state
 
 
-def record_history(snapshot, *, state_path, history_output, output, observed_at, timezone):
+def record_history(snapshot, *, state_path, history_output, output, observed_at, timezone, cloud_series=None):
     """Write-ahead state commit, then replayable private atomic exports.
 
     Pre-commit failures leave counters unadvanced: retry the same supplied
@@ -420,7 +422,8 @@ def record_history(snapshot, *, state_path, history_output, output, observed_at,
     with history_lock(state_path, history_output, output) as paths:
         state, preimage = read_history_state(history, paths['state'])
         # Validate new input/time/counts before attempting even pending exports.
-        updated = history._observe_validated(state, snapshot, observed_at=observed_at, timezone=timezone)
+        updated = history._observe_validated(state, snapshot, observed_at=observed_at, timezone=timezone,
+                                             cloud_series=cloud_series)
         return _commit_history(history, paths, state, preimage, updated)
 
 
@@ -479,11 +482,16 @@ def unique_object(pairs):
     return result
 
 
-def read_json(path):
+def read_json(path, *, cloud_series=None):
     data = json.loads(read_bytes(path), object_pairs_hook=unique_object)
     if (not isinstance(data, dict) or data.get('contract') != 'hermes-session-model-usage/1'
             or data.get('counterSemantics') != 'hermes-canonical/1' or 'rows' not in data):
         raise ValueError('unsupported export contract')
+    # Do not discard a bound export's provenance on the standalone --json path.
+    if (('cloudSeries' in data) != (cloud_series is not None) or data.get('cloudSeries') != cloud_series
+            or (cloud_series is not None and (type(cloud_series) is not str
+                or not re.fullmatch(r'[a-f0-9]{64}', cloud_series)))):
+        raise ValueError('Cloud series association changed')
     return data['rows']
 
 

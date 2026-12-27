@@ -39,10 +39,10 @@ def validate_schema(db, adapter):
     if (len(tables) != 2 or any(kind != 'table' or not sql or 'VIRTUAL' in sql.upper()
                                 for _, kind, sql in tables)):
         raise ValueError('expected ordinary canonical tables')
-    # v32 adds runtime/worker declarations; v33 only re-tags delegate metadata
-    # in sessions.model_config. Neither changes this exact usage-ledger contract.
+    # v32 adds runtime/worker declarations; v33 through v35 only update delegate
+    # and handoff metadata in sessions.model_config. The usage ledger is unchanged.
     # Admit only reviewed versions; the exact ledger shape remains mandatory.
-    if db.execute('SELECT version FROM schema_version LIMIT 2').fetchall() not in ([(31,)], [(32,)], [(33,)]):
+    if db.execute('SELECT version FROM schema_version LIMIT 2').fetchall() not in ([(31,)], [(32,)], [(33,)], [(34,)], [(35,)]):
         raise ValueError('unsupported canonical schema')
     columns = db.execute('PRAGMA table_xinfo(session_model_usage)').fetchall()
     names = [*adapter.KEY_FIELDS, 'api_call_count', *adapter.COUNTERS[:5],
@@ -366,7 +366,9 @@ def run(args):
     if compact:
         adapter.MAX_HISTORY_SOURCES = adapter.MAX_SOURCES
     history = adapter.history_module()
-
+    cloud_series = getattr(args, 'expected_cloud_series', None)
+    if cloud_series is not None:
+        history.source_id(cloud_series)
     history.label(args.profile)
     history.calendar_zone(args.timezone)
     if args.observed_at is not None: history.instant(args.observed_at)
@@ -382,10 +384,16 @@ def run(args):
         binding = {'feed':'hermes-canonical-feed/1',
                    'configBinding':digest([args.profile,args.timezone,*(str(p) for p in
                        (args.canonical_output,args.history_state,args.history_output,args.output))])}
+        if cloud_series is not None:
+            if digest(['hermes-cloud-series/1', stable['digest'], binding['configBinding']]) != cloud_series:
+                raise ValueError('Cloud series association changed')
+            binding['cloudSeries'] = cloud_series
         previous = None
         if preimage is not None:
             previous = json.loads(adapter.read_bytes(args.canonical_output, limit=adapter.MAX_INPUT),
                                   object_pairs_hook=adapter.unique_object)
+            if isinstance(previous, dict) and ('cloudSeries' in previous) != (cloud_series is not None):
+                raise ValueError('Cloud series association changed')
             if (not isinstance(previous, dict) or any(previous.get(k) != v for k,v in binding.items()) or
                     previous.get('contract') != 'hermes-session-model-usage/1' or
                     previous.get('counterSemantics') != 'hermes-canonical/1' or
@@ -395,6 +403,8 @@ def run(args):
             raise ValueError('existing history without feed association')
         binding.update(source_association(previous, stable, digest([str(source),*identity])))
         state, state_preimage = adapter.read_history_state(history, args.history_state)
+        if state is not None and state.get('cloudSeries') != cloud_series:
+            raise ValueError('Cloud series association changed')
         pinned = profile_bindings(previous)
         if state is not None and any(s['profile'] != args.profile and s['profile'] not in pinned
                                      for s in state['sources'].values()):
@@ -417,7 +427,7 @@ def run(args):
         # All semantic input/history checks run before canonical publication.
         expected_snapshot = adapter.canonical_snapshot(rows,args.profile)
         updated = history._observe_validated(state, expected_snapshot, observed_at=observed_at,
-                                             timezone=args.timezone, compact=compact)
+                                             timezone=args.timezone, cloud_series=cloud_series, compact=compact)
         if adapter.fingerprint(args.history_state) != state_preimage:
             raise ValueError('history changed during acquisition')
         record = {'contract':'hermes-session-model-usage/1', 'counterSemantics':'hermes-canonical/1',
@@ -427,7 +437,8 @@ def run(args):
         if adapter.preimage_digest(adapter.fingerprint(args.canonical_output)) != expected_digest:
             raise ValueError('canonical publication readback differs')
         # Exercise the EXISTING explicit export adapter, not an alternative history writer.
-        snapshot = adapter.canonical_snapshot(adapter.read_json(args.canonical_output), args.profile)
+        published_rows = adapter.read_json(args.canonical_output, cloud_series=cloud_series)
+        snapshot = adapter.canonical_snapshot(published_rows, args.profile)
         if (snapshot != expected_snapshot or
                 adapter.preimage_digest(adapter.fingerprint(args.canonical_output)) != expected_digest):
             raise ValueError('parsed canonical export differs from acquired source')
@@ -490,6 +501,7 @@ def refusal_code(error):
         'canonical ledger shape drifted': 'E_SCHEMA',
         'unsupported journal mode': 'E_SCHEMA',
         'backward or conflicting repeated observation': 'E_CLOCK_BACKWARD',
+        'Cloud series association changed': 'E_CLOUD_SERIES',
     }
     message = error.args[0] if len(error.args) == 1 and type(error.args[0]) is str else None
     return known.get(message, 'E_VALIDATION')
@@ -506,6 +518,7 @@ def main(argv=None):
     parser.add_argument('--history-output', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--compact-history', action='store_true', help='opt in to private v2 and bounded public groups')
+    parser.add_argument('--expected-cloud-series', help='Require this preapproved source and destination association')
     parser.add_argument('--observed-at', help='optional explicit RFC3339 instant; otherwise UTC observation clock')
     parser.add_argument('--max-source-bytes', type=byte_count, default=MAX_DB_BYTES,
                         help=f'explicit opt-in main SQLite file byte ceiling (default 1 GiB, '

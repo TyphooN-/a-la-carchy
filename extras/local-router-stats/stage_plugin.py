@@ -143,7 +143,7 @@ RECORDED_TOKEN_FUNCTIONS = '''  // Preserve absent counters: native numberValue(
     return lines.join("\\n")
   }
 
-  function recordedTokenTotalsFor(list, nativeCodex, hermes, rollup) {
+  function recordedTokenTotalsFor(list, nativeCodex, hermes, rollup, cloudSeries) {
     var cloud = {today: {value: 0, known: 0, sources: 0, overflow: false},
                  week: {value: 0, known: 0, sources: 0, overflow: false},
                  history: {value: 0, known: 0, sources: 0, overflow: false}}
@@ -187,7 +187,10 @@ RECORDED_TOKEN_FUNCTIONS = '''  // Preserve absent counters: native numberValue(
     }
     // Owned Hermes accounting is a distinct, local-only ledger. Quota slots
     // never receive its unattributed counters and native CLI history stays separate.
-    if (hermes && hermes.id === "hermes-token-accounting" && hermes.schemaVersion === 1
+    // A successor cumulative record does not belong to the legacy reader.
+    if (hermes && (cloudSeries === undefined ? !Object.prototype.hasOwnProperty.call(hermes, "cloudSeries")
+                                             : History.cloudSeriesMatches(hermes, cloudSeries))
+        && hermes.id === "hermes-token-accounting" && hermes.schemaVersion === 1
         && hermes.contract === "hermes-token-accounting/1" && hermes.readOnly === true
         && Array.isArray(hermes.sources) && hermes.sources.length <= 4096) {
       var hseen = Object.create(null)
@@ -2589,7 +2592,22 @@ def transform_hermes_plan_labels(text):
     return text
 
 
-def render(source, plugin_id):
+def bind_cloud_series(main, series):
+    """Switch the private chart inputs together; never redirect Local or quota."""
+    if type(series) is not str or not re.fullmatch(r'[a-f0-9]{64}', series):
+        raise ValueError('invalid Cloud series binding')
+    for default in ('hermes-token-accounting/history.json', 'hermes-token-accounting/usage.json',
+                    'local-router/agents/unified_daily.json'):
+        parent, leaf = default.rsplit('/', 1)
+        main = replace_once(main, '"/omarchy/' + default + '"', '"/omarchy/' + parent + '/successor/' + leaf + '"')
+    encoded = json.dumps(series)
+    main = replace_once(main, 'History.parseHistory(text())', 'History.parseHistory(text(), ' + encoded + ')')
+    main = replace_once(main, 'History.parseRollup(content)', 'History.parseRollup(content, ' + encoded + ')')
+    totals = 'recordedTokenTotalsFor(enabledProviders, null, hermesAccountingAgent.record, null)'
+    return replace_once(main, totals, totals[:-1] + ', ' + encoded + ')')
+
+
+def render(source, plugin_id, *, cloud_series=None):
     """Validate the source and return what a clone replaces. Writes nothing."""
     source = Path(source)
     source_files(source)
@@ -2612,6 +2630,8 @@ def render(source, plugin_id):
     if line_native and hashlib.sha256(source_bytes(source/'Agent.qml')).hexdigest() != LINE_AGENT_SHA256:
         raise ValueError(UNSUPPORTED)
     main = transform_main(native_main.decode())
+    if cloud_series is not None:
+        main = bind_cloud_series(main, cloud_series)
     layout, panel = patch_panel(native_panel.decode())
     dependencies = {}
     dependency_input_bytes = 0
