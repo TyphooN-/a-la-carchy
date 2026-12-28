@@ -9,14 +9,18 @@ local inference.
 
 The limits-first Agents panel in `omarchy-dev 4.0.0.r6694.g821ae58-1` and
 `4.0.0.r7017.g84cfb93` is supported, including the latter's lazy content and
-localized trouble label. Local appears as a provider section alongside Claude Code,
+localized trouble label. Two releases of the newer panel with one line per account
+are supported as well: `a900c1f706` and `412fc7bde0` (unchanged in
+`4.6.0.r9863.g2aabd11`). The stager checks Main, Panel, Agent, the reorder
+helper and the Tailscale icon together and refuses mismatched revisions. Local appears as a provider section alongside Claude Code,
 **native Grok**, and dynamically inventoried, read-only **Hermes credentials**, rather
 than recreating the old tab layout. Its section shows collector
 status, today's measured tokens, the measured seven-day total with recording
 coverage, and every observed model's daily total. It uses the widget's native
 light/dark provider-icon convention. Local's sampled counters are kept out of
 the cross-subscription subtotal and never appear as a subscription quota
-meter or an authentication error. An unrecorded today displays **—**, not zero.
+meter or an authentication error. The "Mostly …" phrase in the panel's summary leaves
+Local out, so it starts with "Cloud history". An unrecorded today displays **—**, not zero.
 
 This Omarchy dev release ships its own Grok collector, including subscription
 limits. The Local clone keeps it unchanged; the optional observed-Grok fallback
@@ -284,3 +288,13 @@ or private-read-only marker. Misplaced router records and private sync payloads
 remain refused. This is source-contract separation, not a same-user authenticity
 or cryptographic provenance guarantee. One dedicated private router observer is
 retained; native transcript refresh does not start another sampler.
+
+For the isolated transcript tests, put unmodified stock shell trees under
+`$OMARCHY_PARITY_NATIVE_ROOT/{running-shell,packaged-shell}`. The comparison arm
+at `$OMARCHY_PATH/shell/plugins/agents` must be a separately captured managed
+panel that already hides transcripts (for example, the bound clone from
+`62bde8d`), not a stock panel or an older build that showed a second Local card.
+`local-transcript-native.py` exercises real Qt readers offscreen. Its
+`stock-lifecycle` mode can reproduce a stale delegate's `reload()` error after
+file removal on stock builds. The managed `generated` and `canonical` runs must
+complete every publication phase without that error.

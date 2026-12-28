@@ -203,6 +203,8 @@ def successor_feed_witness(paths, registry, series):
             if not isinstance(word, str): raise ValueError
             args.append(word.replace('%%', '%').replace('$$', '$'))
             command = command[end:].lstrip(' ')
+        compact = args[-1:] == ['--compact-history']
+        if compact: args.pop()
         if len(args) % 2 or args[-2:] != ['--expected-cloud-series', series]:
             raise ValueError('unit series differs')
         flags = dict(zip(args[4::2], args[5::2], strict=True))
@@ -210,18 +212,20 @@ def successor_feed_witness(paths, registry, series):
         rendering.accounting_config = {k: flags.pop('--'+v) for k, v in manage.ACCOUNTING_OPTIONS.items()}
         rendering.accounting_max_source_bytes = flags.pop('--max-source-bytes', None)
         rendering.accounting_expected_cloud_series = flags.pop('--expected-cloud-series')
+        rendering.accounting_compact_history = compact
         if flags or dict(manage.accounting_units(rendering)) != {p: files[p][0] for p in units}:
             raise ValueError('unit route differs')
-        return (files, rendering.accounting_config)
+        return (files, rendering.accounting_config, compact)
     except (OSError, ValueError, KeyError, manage.Refused):
         raise manage.Refused('managed successor feed does not match; preserved') from None
 
 
-def successor_baseline(paths, config, route):
+def successor_baseline(paths, config, route, compact=False):
     """Read-only custody check of the canonical feed and its committed products."""
     try:
         feed = manage.load('alc_cloud_feed', paths.accounting_collector)
         adapter = feed.adapter_module()
+        if compact: adapter.MAX_HISTORY_SOURCES = adapter.MAX_SOURCES  # the same admission limit as the feed
         history = adapter.history_module()
         files = {key: paths.successor_output_dir/name for key, name in manage.SUCCESSOR_FILES.items()}
         fingerprints = {p: adapter.fingerprint(p) for p in files.values()}
@@ -239,7 +243,9 @@ def successor_baseline(paths, config, route):
             raise ValueError('baseline association differs')
         rows = adapter.read_json(canonical, cloud_series=cloud_series)
         snap = adapter.canonical_snapshot(rows, config['profile'])
-        history.observe(state, snap, observed_at=state['observedAt'], timezone=state['timezone'], cloud_series=cloud_series)
+        # A compact journal whose unit lost the flag is refused here, exactly as its own feed refuses it.
+        history.observe(state, snap, observed_at=state['observedAt'], timezone=state['timezone'],
+                        cloud_series=cloud_series, compact=compact)
         products = adapter.export_records(history, state)
         for kind, key in (('history', 'history-output'), ('accounting', 'output')):
             path = files[key]
@@ -324,8 +330,8 @@ def upgrade(paths, preimage=None, *, unused=False, plan=None, registry=None, clo
             manage.clone_cloud_route({'omarchy': {manage.CLOUD_ROUTE_KEY: cloud_route}})
             if prior_cloud is not None and prior_cloud != cloud_route:
                 raise manage.Refused(manage.CLOUD_CHANGE)
-            witness, feed_config = successor_feed_witness(paths, registry, cloud_route['series'])
-            fingerprint, publications = successor_baseline(paths, feed_config, cloud_route)
+            witness, feed_config, compact = successor_feed_witness(paths, registry, cloud_route['series'])
+            fingerprint, publications = successor_baseline(paths, feed_config, cloud_route, compact)
     plan = plan if plan is not None else manage.clone_plan(paths)
     local, rendered, _ = plan
     if cloud_route is not None:

@@ -37,7 +37,7 @@ QS = Path('/usr/bin/qs')
 EXPECTED_STUBS = ('omarchy-agent-usage-update', 'omarchy-agent-account-add', 'omarchy-agent-local')
 FORBIDDEN_STUBS = ('omarchy-agent', 'omarchy-agent-prompt', 'omarchy-agent-account-rename', 'omarchy-agent-account-use',
                    'omarchy-agent-account-remove', 'omarchy-default-agent', 'omarchy-agent-make', 'omarchy-models',
-                   'uwsm-app', 'gtk-launch', 'omarchy-launch-floating-terminal-with-presentation',
+                   'omarchy-studio', 'omarchy-launch-app', 'omarchy-agent-desktop', 'uwsm-app', 'gtk-launch', 'omarchy-launch-floating-terminal-with-presentation',
                    'omarchy-agent-account-mode', 'omarchy-launch-browser', 'bash', 'sh', 'curl', 'systemctl', 'grok', 'claude', 'codex')
 
 
@@ -181,10 +181,12 @@ with tempfile.TemporaryDirectory(prefix='ag-') as td:
     # Admit and stage the real native source unchanged. Eager geometry below is
     # a declared renderer-only compatibility stimulus, not a synthetic source ABI.
     candidate = os.environ.get('ALACARCHY_AGENTS_CANDIDATE')
+    cloud_route = None
     if candidate:
         manager = load('qml_manager', ROOT/'extras/agents-clone/manage.py')
         assert manager.clone_info(Path(candidate)) is not None, 'candidate is not a complete managed clone'
         candidate_manifest = json.loads((Path(candidate)/'manifest.json').read_text())
+        cloud_route = manager.clone_cloud_route(candidate_manifest)
         native_fingerprint = stager.fingerprint(STOCK)
         origin_path = os.environ.get('ALACARCHY_AGENTS_ORIGIN_MANIFEST')
         if origin_path:
@@ -236,6 +238,8 @@ with tempfile.TemporaryDirectory(prefix='ag-') as td:
             (fixture/'Ui'/path.name).symlink_to(path)
     (fixture/'Ui/KeyboardPanel.qml').write_text('''import QtQuick
 import Quickshell
+import qs.Commons
+import qs.Commons as Commons
 // Test stand-in for the layer-shell popup: same API, plain Item.
 Item {
   id: root
@@ -246,7 +250,11 @@ Item {
   property QtObject bar: null
   property var owner: null
   property int margin: 0
-  property int padding: 0
+  // As in KeyboardPanel and BorderSurface. The native scroll bar extends into
+  // the padding; a zero here makes its reach negative and clips the calendar.
+  property int padding: Style.spacing.popupPadding
+  property var borderSpec: Border.surfaceSpec("popups", "border", Commons.Color.popups.border, Math.max(1, Style.space(2)))
+  readonly property real verticalContentInset: padding * 2 + Border.top(borderSpec) + Border.bottom(borderSpec)
   property int contentWidth: 380
   property int contentHeight: 600
   property bool centerOnBar: false
@@ -264,13 +272,21 @@ Item {
   property real availableCardWidth: Quickshell.env("ALACARCHY_WIDTH_CASE") === "narrow" ? 248 : 0
   function fittedContentWidth(width, cap) { var d = Math.max(1, Number(width) || 1); var m = availableCardWidth > 0 ? availableCardWidth : d; if (Number(cap) > 0) m = Math.min(m, Number(cap)); return Math.round(Math.min(d, m)) }
   readonly property int availableCardHeight: Quickshell.env("ALACARCHY_SCREEN_CASE") === "short" ? 450 : 1400
-  function fittedContentHeight(height, cap) { var d = Math.max(1, Number(height) || 0); var maximum = Number(cap) > 0 ? Math.min(availableCardHeight, Number(cap)) : availableCardHeight; return Math.round(Math.min(d, maximum)) }
+  function fittedContentHeight(height, cap) {
+    var desired = Math.max(verticalContentInset, (Number(height) || 0) + verticalContentInset)
+    var maximum = Number(cap) > 0 ? Math.min(availableCardHeight, Number(cap)) : availableCardHeight
+    return Math.round(Math.min(desired, maximum))
+  }
   function cappedContentHeight(height) { return Math.max(1, Number(height) || 1) }
   width: contentWidth
   height: contentHeight
   Item {
     id: contentHolder
     anchors.fill: parent
+    anchors.leftMargin: root.padding + Border.left(root.borderSpec)
+    anchors.rightMargin: root.padding + Border.right(root.borderSpec)
+    anchors.topMargin: root.padding + Border.top(root.borderSpec)
+    anchors.bottomMargin: root.padding + Border.bottom(root.borderSpec)
     Loader {
       id: contentLoader
       anchors.fill: parent
@@ -292,7 +308,26 @@ Item {
     if ACCOUNTING_CASE != 'missing':
         assert history_case == 'missing', 'accounting cases own their paired history fixture'
         history_case = {'baseline':'baseline', 'zero':'zero'}.get(ACCOUNTING_CASE, 'observed')
-    cumulative_path = state/'omarchy/hermes-token-accounting/usage.json'
+    accounting_dir = state/'omarchy/hermes-token-accounting'
+    if cloud_route:
+        accounting_dir /= 'successor'
+        accounting_dir.mkdir(mode=0o700, parents=True)
+        publisher = load('qml_publisher', ROOT/'extras/local-router-stats/hermes_accounting.py')
+    cumulative_path = accounting_dir/'usage.json'
+
+    def for_route(record):
+        assert 'cloudSeries' not in record
+        return dict(record, cloudSeries=cloud_route['series']) if cloud_route else record
+
+    def fixture_output(path):
+        # The CLI fixture writes the ordinary route. Keep it there as a decoy
+        # and publish the synthetic records the bound candidate actually reads.
+        if not cloud_route:
+            return path
+        target = accounting_dir/path.name
+        publisher.publish(for_route(json.loads(path.read_text())), target)
+        return target
+
     expected_accounting = None
     history_fixture = None
     control_fixture = None
@@ -306,12 +341,15 @@ Item {
         history_path = history_fixture.fixture(state, producer_case,
             provider='anthropic' if ACCOUNTING_CASE != 'missing' else 'openai-codex',
             include_local=ACCOUNTING_CASE != 'missing')
+        written = fixture_output(history_path.with_name('usage.json'))
+        assert written == cumulative_path
+        history_path = fixture_output(history_path)
         expected_accounting = json.loads(cumulative_path.read_text())
         if history_case in ('controls', 'inventory'):
             control_fixture = load('history_controls_fixture', ROOT/'tests/agents-history-controls.py')
             # The large inventory is the backend projection of the live 313-identity shape.
             control_data = control_fixture.projected() if history_case == 'controls' else control_fixture.inventory()
-            history_path.write_text(json.dumps(control_data))
+            history_path.write_text(json.dumps(for_route(control_data)))
             print('HISTORY_CONTROLS_FIXTURE ' + json.dumps({'sources':len(control_data['sources']),
                   'events':len(control_data['events']),
                   'sha256':hashlib.sha256(history_path.read_bytes()).hexdigest()}), flush=True)
@@ -1018,7 +1056,7 @@ ShellRoot {
     return {stage:label, view:panel.historyView, selectors:selectorNames(panel, []),
       section:section ? {width:section.width, height:section.height} : null,
       cards:body ? providerGeometry(panel, body, []) : [],
-      fitting:body && header ? {popup:header.parent.height, body:body.height, content:body.contentHeight,
+      fitting:body && header ? {popup:namedItem(panel, "keyboardPanel").height, body:body.height, content:body.contentHeight,
         scrolling:body.interactive, header:header.height, bodyY:body.y} : null,
       observation:panel.observedHistory.data ? panel.observedHistory.data.observedAt : null,
       state:panel.observedHistory.state,
@@ -1641,6 +1679,7 @@ ShellRoot {
       for (var h=0;h<hermesIds.length;h++) remote.providers[hermesIds[h]].providerName = "WRONG SYNC LABEL"
       admission.aggregateData = admission.aggregateSnapshots([remote])
       admission.syncRevision++
+      var popup = namedItem(panel, "keyboardPanel")
       console.log("AGENTS_QML_RESULT " + JSON.stringify({
         hermes: list.filter(function(p) { return hermesIds.indexOf(p.providerId) >= 0 }),
         credentialVisibleProof: credentialProof,
@@ -1679,7 +1718,8 @@ ShellRoot {
         pinnedGeometry: header ? {visible:header.visible, y:header.y, width:header.width, height:header.height,
                                   bodyY:body ? body.y : -1, scrollY:body ? body.contentY : -1,
                                   bodyHeight:body ? body.height : -1, bodyContent:body ? body.contentHeight : -1,
-                                  popupHeight:header.parent.height, inset:0} : null,
+                                  popupHeight:popup.height, inset:popup.verticalContentInset,
+                                  innerHeight:header.parent.height} : null,
         providerGeometry: body ? providerGeometry(panel, body, []) : [],
         barTokens: tokenBar ? {text:tokenBar.labelText, glyph:tokenBar.text, vertical:tokenBar.vertical,
                               paintedWidth:tokenBar.glyphPaintedWidth, texts:shownTexts(tokenBar, []),
@@ -1829,7 +1869,7 @@ ShellRoot {
                                             'invalid':'partial', 'partial-combined':'zero', 'zero':'initial',
                                             'inventory':'initial'}.get(stage)
                                     if case:
-                                        data = control_fixture.projected(case)
+                                        data = for_route(control_fixture.projected(case))
                                         temporary = history_path.with_suffix('.next')
                                         with temporary.open('w') as stream:
                                             json.dump(data, stream)
@@ -1854,6 +1894,8 @@ ShellRoot {
                                     path = history_fixture.fixture(state,
                                         'observed' if stage == 'wrong-path' else 'cumulative-zero',
                                         provider='anthropic', include_local=True, history=False)
+                                    path = fixture_output(path)
+                                    assert path == cumulative_path
                                     reactive_records['observed' if stage == 'wrong-path' else 'zero'] = json.loads(path.read_text())
                                 elif stage == 'zero':
                                     cumulative_path.unlink()
@@ -2193,6 +2235,7 @@ ShellRoot {
         assert redundant not in fixed, (redundant, fixed)
     assert geometry['bodyY'] >= geometry['y'] + geometry['height'], geometry
     available = 450 if screen_case == 'short' else 1400
+    assert abs(geometry['popupHeight'] - geometry['inset'] - geometry['innerHeight']) <= 1, geometry
     natural = geometry['bodyY'] + geometry['bodyContent'] + geometry['inset']
     assert abs(geometry['popupHeight'] - min(available, natural)) <= 2, geometry
     if natural <= available:

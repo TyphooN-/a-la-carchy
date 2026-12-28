@@ -12,10 +12,37 @@ LAZY_CONTENT_HEADER = '    content: PanelKeyCatcher {\n      id: keyCatcher\n   
 
 CURRENT_PREFIX_SHA256 = '94c0ce7060681785ec92cc318bbd7d54764e0e2a0f42955f89b3e5711030605a'
 CURRENT_PANEL_SHA256 = '4fe2114698f1fe5b960c9bdbe72c2be3e8f9e78fc88996c86d7cd095d6684c89'
-LINE_PANEL_SHA256 = '179bfe8035ebb5863a9ce663b7bf58dd4f27db0479e32fb0ffcbc49b7f141f4b'
 TAILSCALE_IMPORT = 'import "../panels/tailscale" as Tailscale\n'
 TAILSCALE_ICON_SHA256 = '05142bf1863a671c3b6b39f4a2455d556e2a75b4a373aa1a559c36c918aa8329'
+# Reviewed subscription-line releases. Each is one matched set of native files:
+# a file from one release is never admitted beside a file from another.
+LINE_NATIVE = (
+    # Omarchy a900c1f706
+    {'panel': '179bfe8035ebb5863a9ce663b7bf58dd4f27db0479e32fb0ffcbc49b7f141f4b',
+     'main': '58f46772f297847bdb7167dca8edc91808d4a8ed9892dceeae73bb6329dd3bb4',
+     'agent': '2b223cfbc2e31f8cf4412f64e9411bdccabca5d864fb236d360f57466127c4af',
+     'reorder': '669cbfe9b28e65bea3673a003f771c1130a9ff0a8df1767dd385cf381f864c84',
+     'icon': '05142bf1863a671c3b6b39f4a2455d556e2a75b4a373aa1a559c36c918aa8329'},
+    # Omarchy 412fc7bde0 (4.6.0.r9857)
+    {'panel': '505e114aa0f8cde88f97b90536280746a8716389e174fecd90ef77a7cae1bffb',
+     'main': '51c6e60239a0096c62687e232a6bb1d421ba357f54f0ee032ba4e18966e30112',
+     'agent': '2b223cfbc2e31f8cf4412f64e9411bdccabca5d864fb236d360f57466127c4af',
+     'reorder': '58daf3700f388c9fe9c7c6c3c22769ff00d40a6ebe12615e85de601dc80c4467',
+     'icon': 'c2b85e45c3650584e38bac83fd04c2663be2f6fa22956d449e023593539f237f'},
+)
 CURRENT_LAZY_CONTENT_HEADER = '    content: PanelKeyCatcher {\n      id: keyCatcher\n      property alias panelFlick: panelFlick\n      property alias hero: hero\n      property alias column: column\n      property alias providerSections: providerSections\n      ConfirmDialog {\n        id: deleteConfirm\n        anchors.fill: parent\n        z: 20\n        opened: root.deleteTarget !== null\n        onOpenedChanged: {\n          // Delete then Return removes, as in every other confirmation;\n          // starting on Cancel made that Return quietly do nothing.\n          selectedIndex = 1\n          if (opened) forceActiveFocus()\n          else root.focusKeys()\n        }\n        Keys.onPressed: function(event) {\n          handleKey(event)\n          event.accepted = true\n        }\n        message: !root.deleteTarget ? ""\n          : root.deleteTarget.localModel && root.deleteTarget.localModel.host ? Commons.I18n.t("agents.networkHideConfirm").arg(root.deleteTarget.localModel.name || root.deleteTarget.localModel.recipe).arg(root.deleteTarget.localModel.host)\n          : root.deleteTarget.localModel ? Commons.I18n.t("agents.localRemoveConfirm").arg(root.deleteTarget.localModel.name || root.deleteTarget.localModel.recipe)\n          : root.deleteTarget.localOffer && root.deleteTarget.localOffer.link ? Commons.I18n.t("agents.linkHideConfirm").arg(root.deleteTarget.providerName)\n          : root.deleteTarget.localOffer ? Commons.I18n.t("agents.localHideOfferConfirm").arg(root.deleteTarget.providerName)\n          : Commons.I18n.t("agents.hideProviderConfirm").arg(root.deleteTarget.providerName)\n        foreground: root.foreground\n        background: root.surface\n        fontFamily: root.fontFamily\n        onCanceled: root.deleteTarget = null\n        onConfirmed: root.confirmDelete()\n      }\n      implicitHeight: column.implicitHeight'
+
+def line_release(panel):
+    """The reviewed subscription-line release this exact native Panel belongs to, or None."""
+    digest = hashlib.sha256(panel.encode()).hexdigest()
+    return next((release for release in LINE_NATIVE if release['panel'] == digest), None)
+
+
+def dependency_hashes(panel):
+    """The (Model.js, TailscaleIcon.qml) this native Panel was reviewed with."""
+    release = line_release(panel)
+    return (release['reorder'], release['icon']) if release else (DEPENDENCY_SHA256, TAILSCALE_ICON_SHA256)
+
 
 def is_modern(text, unsupported):
     markers = SOURCE_IMPORT in text or 'Reorder.' in text or '  function localActions(model) {' in text
@@ -35,9 +62,8 @@ def is_modern(text, unsupported):
 
 
 def transform(text, replace_once):
-    digest = hashlib.sha256(text.encode()).hexdigest()
-    line_native = digest == LINE_PANEL_SHA256
-    if digest in (CURRENT_PANEL_SHA256, LINE_PANEL_SHA256):
+    line_native = line_release(text) is not None
+    if line_native or hashlib.sha256(text.encode()).hexdigest() == CURRENT_PANEL_SHA256:
         # Only the native drawing primitive is copied, never its service/panel.
         text = replace_once(text, TAILSCALE_IMPORT, '')
         text = replace_once(text, 'Tailscale.TailscaleIcon {', 'AgentsTailscaleIcon {')

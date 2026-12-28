@@ -16,8 +16,6 @@ SOURCE_ID = 'omarchy.agents'
 NAME = 'Agents + Local'
 MARK = 'local-router-stats/1'
 UNSUPPORTED = 'unsupported Agents source; refusing an ambiguous patch'
-LINE_MAIN_SHA256 = '58f46772f297847bdb7167dca8edc91808d4a8ed9892dceeae73bb6329dd3bb4'
-LINE_AGENT_SHA256 = '2b223cfbc2e31f8cf4412f64e9411bdccabca5d864fb236d360f57466127c4af'
 
 # Follow the native dev panel's dark/light provider-mark convention.
 LOCAL_ICON = '''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
@@ -1092,7 +1090,7 @@ def transform_main(text):
     # In this native ABI, Main exposes account lines for the panel but keeps
     # unsplit providers for accounting. Do not infer that ABI from a fallback.
     line_native = '  function accountLines(list) {' in text
-    if line_native and hashlib.sha256(text.encode()).hexdigest() != LINE_MAIN_SHA256:
+    if line_native and hashlib.sha256(text.encode()).hexdigest() not in {r['main'] for r in navigation_module().LINE_NATIVE}:
         raise ValueError(UNSUPPORTED)
     # Keep the refresh fallback safe while Qt tears down a removed reader.
     # Both admitted native versions have this exact body; drift must refuse.
@@ -1864,8 +1862,13 @@ TOKEN_PROVIDER_TEXT = '''    Text {
 
 '''
 
+MODEL_MIX = '    if (topModel !== "" && byModel[topModel] > 0) phrases.push(Commons.I18n.t("agents.mostlyModel").arg(topModel))'
+
+
 def transform_token_visibility(text, *, current_native=False, line_native=False):
     """Supported limits-first layout only; every anchor is unique and required."""
+    if 'agents.mostlyModel' in text:  # The mix leaves Local out, so it must not read as the whole workload.
+        text = replace_once(text, MODEL_MIX, MODEL_MIX.replace('phrases.push(', 'phrases.push("Cloud history · " + '))
     text = replace_once(text, 'import qs.Ui\n', 'import qs.Ui\nimport "History.js" as History\nimport qs.Ui as Ui\n')
     text = replace_once(text, '  function planLabel(p) {', HISTORY_PANEL_FUNCTIONS + TOKEN_PANEL_FUNCTIONS + CALIBRATION_PANEL_FUNCTIONS + '  function planLabel(p) {')
     text = replace_once(text, '    id: button\n    anchors.fill: parent\n    bar: root.bar\n    text: "󱚣"',
@@ -2246,6 +2249,7 @@ def transform_line_panel(text, navigation):
         ('  function defaultIdFor(provider) {\n    if (!provider) return ""',
          '  function defaultIdFor(provider) {\n    if (!provider || provider.readOnly === true) return ""'),
         ('    var id = p.iconId || p.providerId\n    var candidates = []',
+         '    if (p.more) return []  // Navigation tiles have no provider mark.\n'
          '    if (p.credentialProvider && p.credentialProvider !== "openai-codex") return []\n'
          '    var id = p.credentialProvider === "openai-codex" ? "codex" : (p.iconId || p.providerId)\n'
          '    var candidates = []'),
@@ -2443,7 +2447,7 @@ PANEL_LAYOUTS = (('limits', transform_panel_limits), ('tabs', transform_panel_ta
 def patch_panel(text):
     """Return one complete supported transform; never claim a partial patch."""
     navigation = navigation_module()
-    if hashlib.sha256(text.encode()).hexdigest() == navigation.LINE_PANEL_SHA256:
+    if navigation.line_release(text) is not None:
         return 'limits', transform_line_panel(text, navigation)
     if '  function modelRows(p) {' in text and '  function providerAccounts(p) {' in text:
         raise ValueError(UNSUPPORTED)
@@ -2544,14 +2548,16 @@ def fingerprint(source):
     navigation = navigation_module()
     panel = source_bytes(source/'Panel.qml').decode()
     if navigation.SOURCE_IMPORT in panel:
+        reorder_sha256, icon_sha256 = navigation.dependency_hashes(panel)
         dependency = source_bytes(source.parent/'panels/elsewhen/Model.js')
-        if hashlib.sha256(dependency).hexdigest() != navigation.DEPENDENCY_SHA256:
+        if hashlib.sha256(dependency).hexdigest() != reorder_sha256:
             raise ValueError(UNSUPPORTED)
         source_files(source, reserved_entries=1, reserved_bytes=len(dependency))
         digest.update(b'dependency:panels/elsewhen/Model.js\0' + hashlib.sha256(dependency).digest())
-        if hashlib.sha256(panel.encode()).hexdigest() in (navigation.CURRENT_PANEL_SHA256, navigation.LINE_PANEL_SHA256):
+        if (navigation.line_release(panel) is not None
+                or hashlib.sha256(panel.encode()).hexdigest() == navigation.CURRENT_PANEL_SHA256):
             icon = source_bytes(source.parent/'panels/tailscale/TailscaleIcon.qml')
-            if hashlib.sha256(icon).hexdigest() != navigation.TAILSCALE_ICON_SHA256:
+            if hashlib.sha256(icon).hexdigest() != icon_sha256:
                 raise ValueError(UNSUPPORTED)
             source_files(source, reserved_entries=2, reserved_bytes=len(dependency) + len(icon))
             digest.update(b'dependency:panels/tailscale/TailscaleIcon.qml\0' + hashlib.sha256(icon).digest())
@@ -2624,11 +2630,16 @@ def render(source, plugin_id, *, cloud_series=None):
     navigation = navigation_module()
     native_main = source_bytes(source/'Main.qml')
     native_panel = source_bytes(source/'Panel.qml')
-    line_native = hashlib.sha256(native_panel).hexdigest() == navigation.LINE_PANEL_SHA256
-    if line_native != (hashlib.sha256(native_main).hexdigest() == LINE_MAIN_SHA256):
+    release = navigation.line_release(native_panel.decode())
+    line_native = release is not None
+    main_sha256 = hashlib.sha256(native_main).hexdigest()
+    if line_native:
+        if (main_sha256 != release['main']
+                or hashlib.sha256(source_bytes(source/'Agent.qml')).hexdigest() != release['agent']):
+            raise ValueError(UNSUPPORTED)
+    elif main_sha256 in {r['main'] for r in navigation.LINE_NATIVE}:
         raise ValueError(UNSUPPORTED)
-    if line_native and hashlib.sha256(source_bytes(source/'Agent.qml')).hexdigest() != LINE_AGENT_SHA256:
-        raise ValueError(UNSUPPORTED)
+    reorder_sha256, icon_sha256 = navigation.dependency_hashes(native_panel.decode())
     main = transform_main(native_main.decode())
     if cloud_series is not None:
         main = bind_cloud_series(main, cloud_series)
@@ -2637,7 +2648,7 @@ def render(source, plugin_id, *, cloud_series=None):
     dependency_input_bytes = 0
     if navigation.LOCAL_IMPORT in panel:
         dependency = source_bytes(source.parent/'panels/elsewhen/Model.js')
-        if hashlib.sha256(dependency).hexdigest() != navigation.DEPENDENCY_SHA256:
+        if hashlib.sha256(dependency).hexdigest() != reorder_sha256:
             raise ValueError(UNSUPPORTED)
         dependency_input_bytes += len(dependency)
         source_files(source, reserved_entries=1, reserved_bytes=dependency_input_bytes)
@@ -2646,7 +2657,7 @@ def render(source, plugin_id, *, cloud_series=None):
         if panel.count('AgentsTailscaleIcon {') != 1:
             raise ValueError(UNSUPPORTED)
         icon = source_bytes(source.parent/'panels/tailscale/TailscaleIcon.qml')
-        if hashlib.sha256(icon).hexdigest() != navigation.TAILSCALE_ICON_SHA256:
+        if hashlib.sha256(icon).hexdigest() != icon_sha256:
             raise ValueError(UNSUPPORTED)
         # Charge complete input files, not the smaller generated JS subset.
         dependency_input_bytes += len(icon)

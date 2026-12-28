@@ -578,8 +578,12 @@ Both histories are kept, and neither command calls systemctl. While a successor 
 selected, ordinary enable, disable, upgrade and tool installs are refused, except
 for removing the optional Grok tab.
 
-The installer does not render `--compact-history`. A successor unit with that flag
-added by hand is not recognized by `--cloud-successor` or `--check-enabled`.
+Add `--accounting-compact-history` to give a new successor feed
+[compact history](#opt-in-compact-history). The choice is made once: an existing pair
+with a different setting is refused, because a feed without the flag cannot continue a
+compact journal. Both `--check-enabled local` and `--upgrade --cloud-successor`
+require the registered units to match the renderer exactly. Only the upgrade also
+checks the journal and refuses a compact journal whose unit lost the flag.
 
 `tests/agents-bound-feed-delivery.py` covers the renderer and the bound source;
 `tests/agents-cloud-lifecycle.py` covers the switch, rollback and re-entry. Both

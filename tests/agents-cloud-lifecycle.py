@@ -54,19 +54,21 @@ runpy.run_path(sys.argv[0],run_name='__main__')
             '--shell',str(self.shell),'--plugins',str(self.plugins),*options],cwd=self.root,env=self.env,
             capture_output=True,text=True,stdin=subprocess.DEVNULL,timeout=16)
 
-    def make_feed(self):
+    def make_feed(self, *, compact=False, sources=1):
         s=bound.delivery.s
         with closing(sqlite3.connect(self.db)) as conn:
             conn.executescript(s.SCHEMA)
             conn.execute('UPDATE schema_version SET version=34')
-            s.insert(conn,s.row(input_tokens=131,output_tokens=0,cache_read_tokens=0,cache_write_tokens=0,reasoning_tokens=0))
+            for i in range(sources):
+                named={} if i==0 else {'session_id':f'PRIVATE_COMPACT_{i}'}
+                s.insert(conn,s.row(input_tokens=131,output_tokens=0,cache_read_tokens=0,cache_write_tokens=0,reasoning_tokens=0,**named))
             conn.commit()
         self.db.chmod(0o600)
         def digest(xs):
             return bound.delivery.m.digest(json.dumps(xs,sort_keys=True,separators=(',',':')).encode())
         binding=digest(['default','UTC',*(str(self.successor/name) for name in bound.FILENAMES)])
         series=digest(['hermes-cloud-series/1',s.stable_identity(self.db)['digest'],binding])
-        self.expect_ok(self.install(series=series,cap=bound.CAP))
+        self.expect_ok(self.install(series=series,cap=bound.CAP,compact=compact))
         argv=self.effective_argv(self.service,self.only_same_route(series))
         self.expect_ok(self.installed('--enable','local'))
         self.successor.mkdir(parents=True,mode=0o700)
@@ -191,6 +193,42 @@ runpy.run_path(sys.argv[0],run_name='__main__')
         self.assertEqual(self.local_db.stat().st_ino,local_inode); self.assertEqual(local_rows(),rows)
         print('MANAGED_LIFECYCLE='+json.dumps({'rollups':[[None,9,9],[0,9,9],[11,9,20]],'rollback':True,
               'reentry':True,'systemctl_calls':[],'local_rows_retained':len(rows),'native_unit_vectors':2},sort_keys=True),flush=True)
+
+    def test_compact_successor_switches_rolls_back_and_reenters_above_the_ordinary_limit(self):
+        pin,feed=self.make_feed(compact=True,sources=1100)
+        self.assertEqual(feed[-1],'--compact-history')
+        self.tick(feed,BASE); self.tick(feed,NEXT)
+        state=json.loads((self.successor/'state.json').read_bytes())
+        self.assertEqual((state['schemaVersion'],len(state['sources'])),(2,1100))
+        guarded={p:p.read_bytes() for p in (self.service,self.timer,self.shell,*(self.successor/n for n in bound.FILENAMES))}
+        self.expect_ok(self.installed('--upgrade','--cloud-successor',pin,BASE,'local'))
+        bound_unit=self.assert_bound(pin,BASE)
+        self.expect_ok(self.installed('--upgrade','--cloud-legacy','local'))
+        self.assertIsNone(self.read_route()); self.expect_ok(self.installed('--check-enabled','local'))
+        self.expect_ok(self.installed('--upgrade','--cloud-successor',pin,BASE,'local'))
+        self.assertEqual(self.assert_bound(pin,BASE),bound_unit)
+        # A manual edit is not a switch back to ordinary storage.
+        self.service.write_bytes(guarded[self.service].replace(b' "--compact-history"',b''))
+        self.assertEqual(self.installed('--check-enabled','local').returncode,1)
+        self.service.write_bytes(guarded[self.service])
+        self.expect_ok(self.installed('--check-enabled','local'))
+        self.assertEqual({p:p.read_bytes() for p in guarded},guarded)
+
+    def test_compact_journal_refuses_a_unit_that_cannot_continue_it(self):
+        pin,feed=self.make_feed(compact=True); self.tick(feed,BASE)
+        unit=self.service.read_text(); flag=' "--compact-history"'
+        self.assertEqual(unit.count(flag),1)
+        def register(text):
+            self.service.write_text(text); doc=json.loads(self.registry.read_bytes())
+            doc['files'][str(self.service)]=bound.delivery.m.digest(text.encode()); self.registry.write_text(json.dumps(doc)+'\n')
+        select=('--upgrade','--cloud-successor',pin,BASE,'local')
+        register(unit.replace(flag,''))
+        self.refused_without_effects(select,'managed successor baseline does not match')
+        for text in (unit.replace(flag,flag*2),unit.replace(' "--expected-cloud-series"',flag+' "--expected-cloud-series"').replace(flag+'\n','\n')):
+            register(text)
+            self.refused_without_effects(select,'managed successor feed does not match')
+        register(unit)
+        self.expect_ok(self.installed(*select)); self.assert_bound(pin,BASE)
 
     def test_selection_requires_registered_feed_and_matching_baseline(self):
         pin,feed=self.make_feed()

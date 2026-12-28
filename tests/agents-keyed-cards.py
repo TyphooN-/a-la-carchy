@@ -76,6 +76,10 @@ class DelegateShapes(unittest.TestCase):
         dependency = source.parent/'panels/elsewhen/Model.js'
         dependency.parent.mkdir(parents=True)
         shutil.copy2(NATIVE.parent/'panels/elsewhen/Model.js', dependency)
+        icon = NATIVE.parent/'panels/tailscale/TailscaleIcon.qml'
+        if icon.is_file():  # Newer panels also draw with this one.
+            (source.parent/'panels/tailscale').mkdir()
+            shutil.copy2(icon, source.parent/'panels/tailscale/TailscaleIcon.qml')
         if old is not None:
             panel = (source / 'Panel.qml').read_text()
             self.assertEqual(panel.count(old), 1, 'the native card shape moved; update this regression')

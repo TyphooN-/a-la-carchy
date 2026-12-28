@@ -108,6 +108,7 @@ class Paths:
                                   for key in ACCOUNTING_OPTIONS}
         self.accounting_max_source_bytes = getattr(args, 'accounting_max_source_bytes', None)
         self.accounting_expected_cloud_series = getattr(args, 'accounting_expected_cloud_series', None)
+        self.accounting_compact_history = getattr(args, 'accounting_compact_history', False)
         self.bridge_home = getattr(args, 'hermes_home', None) or Path(os.environ.get('HERMES_HOME') or home/'.hermes')
         self.bridge_state = state/'omarchy/hermes-codex'
         self.bridge_usage = state/'omarchy/agents/usage'
@@ -911,6 +912,9 @@ def accounting_units(paths):
             raise Refused('Cloud series requires the four successor destinations')
     elif any(Path(values[key]).is_relative_to(successor) for key in SUCCESSOR_FILES):
         raise Refused('successor destinations require a Cloud series binding')
+    if paths.accounting_compact_history and series is None:
+        # Ordinary units may be re-rendered later; dropping the flag then would stop the feed.
+        raise Refused('compact history requires a Cloud series binding')
     max_source_bytes = getattr(paths, 'accounting_max_source_bytes', None)
     if max_source_bytes is not None:
         try:
@@ -920,6 +924,8 @@ def accounting_units(paths):
         arguments.extend(('--max-source-bytes', max_source_bytes))
     if series is not None:
         arguments.extend(('--expected-cloud-series', series))
+    if paths.accounting_compact_history:
+        arguments.append('--compact-history')
     command = ' '.join(unit_argument(value) for value in arguments)
     template = checkout_bytes('local-router-stats/canonical-feed.service.in')
     if template.count(b'@EXEC_START@') != 1:
@@ -976,6 +982,8 @@ def main():
                         help='Dormant accounting feed only: explicit main-file byte ceiling; feed defaults and hard limits apply')
     parser.add_argument('--accounting-expected-cloud-series',
                         help='Dormant successor feed only: preapproved source/destination association (lowercase SHA-256)')
+    parser.add_argument('--accounting-compact-history', action='store_true',
+                        help='Dormant successor feed only: keep up to 4,096 private sources; cannot be undone for its journal')
     modes = parser.add_mutually_exclusive_group(required=True)
     for mode in ('enable', 'disable', 'upgrade', 'install-tools', 'install-bridge', 'install-accounting-feed', 'check-enabled', 'check-disabled', 'providers'):
         modes.add_argument('--' + mode, action='store_const', dest='mode', const=mode)
@@ -1003,7 +1011,8 @@ def main():
         parser.error('Cloud reader selection requires --upgrade local without --preimage')
     if args.mode != 'install-accounting-feed' and (
             any(getattr(args, 'accounting_' + k.replace('-', '_')) is not None for k in ACCOUNTING_OPTIONS)
-            or args.accounting_max_source_bytes is not None or args.accounting_expected_cloud_series is not None):
+            or args.accounting_max_source_bytes is not None or args.accounting_expected_cloud_series is not None
+            or args.accounting_compact_history):
         parser.error('accounting options require --install-accounting-feed')
     paths = Paths(args)
     if args.mode.startswith('check-'):

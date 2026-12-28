@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,6 +47,9 @@ class LineNative(unittest.TestCase):
         source = (SOURCE / 'Main.qml').read_text()
         main = STAGE.transform_main(source)
         native = ('accountLines', 'lineId', 'orderedProviders', 'moveProvider', 'localModelAdded')
+        if '  function launchModeFor(provider) {' in source:
+            for name in ('launchModeKey', 'launchModeFor', 'setLaunchMode'):
+                self.assertEqual(function(main, name), function(source, name), name)
         for name in native:
             self.assertEqual(function(main, name), function(source, name), name)
         functions = '\n'.join(function(main, name) for name in (*native, 'displayProvider',
@@ -138,21 +142,63 @@ console.log('LINE_MAIN_OK');
                     STAGE.stage(tree / 'agents', target, 'fixture.subscription-lines')
                 self.assertFalse(target.exists())
 
+    def test_files_from_two_reviewed_releases_are_never_combined(self):
+        navigation = STAGE.navigation_module()
+        release = navigation.line_release((SOURCE / 'Panel.qml').read_text())
+        self.assertIsNotNone(release)
+        self.assertEqual(len({r['panel'] for r in navigation.LINE_NATIVE}), len(navigation.LINE_NATIVE))
+        for member in ('main', 'agent', 'reorder', 'icon'):
+            # This tree's own file, recorded only under some other reviewed release.
+            navigation.LINE_NATIVE = (dict(release, **{member: '0' * 64}), dict(release, panel='1' * 64))
+            with self.subTest(member=member), patch.object(STAGE, 'navigation_module', return_value=navigation):
+                with self.assertRaisesRegex(ValueError, 'unsupported'):
+                    STAGE.render(SOURCE, 'fixture.subscription-lines')
+        navigation.LINE_NATIVE = (release,)
+        with patch.object(STAGE, 'navigation_module', return_value=navigation):
+            STAGE.render(SOURCE, 'fixture.subscription-lines')
+
+    def test_more_tiles_use_the_glyph_without_requesting_missing_icons(self):
+        panel = STAGE.render(SOURCE, 'fixture.subscription-lines')['Panel.qml']
+        self.js({'icons': function(panel, 'iconCandidatesForProvider')}, r'''
+const assert = require('node:assert/strict');
+const source = JSON.parse(require('node:fs').readFileSync(0, 'utf8')).icons;
+const icons = require('node:vm').runInNewContext(source + '\niconCandidatesForProvider', {
+  Qt: {resolvedUrl: path => path}, Util: {luminance: value => value}
+});
+for (const surface of [0.1, 0.9]) {
+  for (const [providerId, more] of [['more-subscriptions','moreSubscriptions'], ['more-providers','moreProviders']])
+    assert.deepEqual(Array.from(icons({providerId, more}, surface)), []);
+  assert.deepEqual(Array.from(icons({providerId:'opencode-go', iconId:'opencode'}, surface)),
+    surface > 0.5 ? ['assets/opencode-light.svg', 'assets/opencode.svg'] : ['assets/opencode.svg']);
+}
+console.log('glyph fallback');
+''', 'glyph fallback')
+
+    def test_model_mix_says_it_describes_cloud_history(self):
+        panel = STAGE.render(SOURCE, 'fixture.subscription-lines')['Panel.qml']
+        self.assertEqual(panel.count('phrases.push("Cloud history · " + Commons.I18n.t("agents.mostlyModel").arg(topModel))'), 1)
+        self.assertEqual(panel.count('agents.mostlyModel'), 1)
+
     def test_native_actions_target_an_account_and_ignore_read_only_rows(self):
         panel = STAGE.render(SOURCE, 'fixture.subscription-lines')['Panel.qml']
         names = ('signOutArgs', 'removable', 'confirmDelete', 'renameAccount', 'desktopFor',
                  'launchDesktop', 'runLine', 'useAccount', 'supportsSignIn', 'signInAgain',
                  'launches', 'defaultIdFor', 'makeDefault')
-        self.js({'functions': '\n'.join(function(panel, n) for n in names)}, r'''
+        modes = '  function prefersGui(provider) {' in panel
+        if modes:
+            names += ('prefersGui',)
+        self.js({'functions': '\n'.join(function(panel, n) for n in names), 'modes': modes}, r'''
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const seed = JSON.parse(require('fs').readFileSync(0, 'utf8'));
-const actions = [];
+const actions = [], remembered = [];
+let lookups = false;
 const ctx = vm.createContext({Util: {execArgv: args => actions.push(Array.from(args))},
-  usage: {defaultAgent: ''}, selectDefault: {}, close: () => {}, addStage: '',
-  signOutProviders: ['claude'], desktopApps: {claude:'fixture'},
+  usage: {defaultAgent: '', launchModeFor: () => 'gui', setLaunchMode: (p, mode) => remembered.push([p.lineId, mode])},
+  selectDefault: {}, close: () => {}, addStage: '', addProcess: {running:false}, isChinaRegion: false,
+  signOutProviders: ['claude'], desktopApps: {claude: seed.modes ? {id:'fixture', name:'Fixture', installable:true} : 'fixture'},
   signInProviders: [{providerId:'claude'}],
-  DesktopEntries: {applications: {values:[{}]}, byId: () => { throw Error('unexpected desktop lookup'); }},
+  DesktopEntries: {applications: {values:[{}]}, byId: () => { if (!lookups) throw Error('unexpected desktop lookup'); return null; }},
   harnessFor: p => p ? 'claude' : '', opensInAgent: () => false,
   beginAdd: (p, privateSlot, retry, command) => actions.push(Array.from(command)),
   setProviderShown: (p, shown) => actions.push(['visibility', p, shown]),
@@ -173,19 +219,32 @@ ctx.signInAgain(readonly, account);
 ctx.runLine(readonly);
 ctx.launchDesktop(readonly);
 ctx.makeDefault(readonly, account);
+if (seed.modes) assert.equal(ctx.prefersGui(readonly), false);
 assert.deepEqual(actions, []);
+assert.deepEqual(remembered, []);
 assert.equal(ctx.usage.defaultAgent, '');
 assert.deepEqual(Array.from(ctx.signOutArgs(native)), ['claude', 'fixture-second']);
 assert.equal(ctx.removable(native), true);
 ctx.renameAccount(native, account, 'Name');
 ctx.makeDefault(native, account);
 ctx.signInAgain(native, account);
+lookups = true;
 ctx.runLine(native);
 assert.deepEqual(actions.slice(0, 3), [
   ['omarchy-agent-account-rename','claude','fixture-second','Name'],
   ['omarchy-agent-account-use','claude','fixture-second'],
   ['omarchy-agent-account-add','--events','--reauth','fixture-second','claude']]);
-assert.deepEqual(actions[3].slice(3), ['run-line','claude','fixture-second','omarchy-agent','--agent','claude']);
+if (seed.modes) {
+  assert.deepEqual(actions[3], ['omarchy-agent','--agent','claude','--account','fixture-second','--cli']);
+  assert.equal(ctx.prefersGui(native), true);
+  ctx.launchDesktop(native);
+  assert.deepEqual(actions[4], ['omarchy-agent-desktop','claude','--account','fixture-second']);
+  assert.deepEqual(remembered, [['claude/fixture-second','cli'],['claude/fixture-second','gui']]);
+  actions.length = 0;
+  ctx.addProcess.running = true;
+  ctx.signInAgain(native, account);
+  assert.deepEqual(actions, []);
+} else assert.deepEqual(actions[3].slice(3), ['run-line','claude','fixture-second','omarchy-agent','--agent','claude']);
 assert.deepEqual(Array.from(ctx.selectDefault.command), ['omarchy-default-agent','--select','claude']);
 console.log('LINE_ACTIONS_OK');
 ''', 'LINE_ACTIONS_OK')

@@ -55,12 +55,13 @@ class BoundFeedDeliveryTests(delivery.f.Fixture):
                 '--source',str(self.source),'--shell',str(self.shell),'--plugins',str(self.plugins),*options],
                 cwd=self.root,env=self.env,capture_output=True,text=True,stdin=subprocess.DEVNULL,timeout=14)
 
-    def install(self, *, series=None, source=None, dest=None, cap=None):
+    def install(self, *, series=None, source=None, dest=None, cap=None, compact=False):
         dest = dest if dest is not None else (self.archive if series is None else self.successor)
         opts = ['--accounting-source',str(source or self.db),'--accounting-profile','default','--accounting-timezone','UTC']
         opts += [value for flag,name in zip(SETTINGS,FILENAMES,strict=True) for value in ('--accounting-'+flag,str(dest/name))]
         if cap is not None: opts += ['--accounting-max-source-bytes',cap]
         if series is not None: opts += [PIN+'='+series]
+        if compact: opts += ['--accounting-compact-history']
         return self.manage('--install-accounting-feed',*opts,'local')
 
     def expect_ok(self, result):
@@ -165,6 +166,30 @@ class BoundFeedDeliveryTests(delivery.f.Fixture):
         self.assertIn('existing protected unit differs or is unregistered',result.stdout)
         self.assertEqual(delivery.f.tree(self.home),before)
         self.assertEqual(self.systemctl_calls(),[])
+
+    def test_compact_history_is_chosen_once_for_a_new_successor(self):
+        self.expect_ok(self.install())
+        before=delivery.f.tree(self.home)
+        result=self.install(compact=True)
+        self.assertNotEqual(result.returncode,0)
+        self.assertIn('compact history requires a Cloud series binding',result.stdout)
+        result=self.manage('--install-tools','--accounting-compact-history','local')
+        self.assertEqual(result.returncode,2)
+        self.assertIn('accounting options require --install-accounting-feed',result.stderr)
+        self.assertEqual(delivery.f.tree(self.home),before)
+        pin='3'*64
+        self.expect_ok(self.install(series=pin,cap=CAP,compact=True))
+        argv=self.only_same_route(pin)
+        self.assertEqual(argv[-3:],['--expected-cloud-series',pin,'--compact-history'])
+        self.effective_argv(self.service,argv)
+        settled=delivery.f.tree(self.home)
+        self.expect_ok(self.install(series=pin,cap=CAP,compact=True))
+        self.assertEqual(delivery.f.tree(self.home),settled)
+        # Without the flag this feed could no longer continue its compact journal.
+        result=self.install(series=pin,cap=CAP)
+        self.assertNotEqual(result.returncode,0)
+        self.assertIn('existing protected unit differs or is unregistered',result.stdout)
+        self.assertEqual(delivery.f.tree(self.home),settled)
 
     def test_managed_successor_does_not_recreate_half_a_pair(self):
         pin='3'*64
