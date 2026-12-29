@@ -566,13 +566,20 @@ class StatsTests(unittest.TestCase):
             self.assertIn(b'function dragTargetFor(', after['AgentsReorder.js'])
         if b'import "../panels/tailscale" as Tailscale\n' in before['Panel.qml']:
             import hashlib
-            admitted_panel = ('179bfe8035ebb5863a9ce663b7bf58dd4f27db0479e32fb0ffcbc49b7f141f4b' if line_native
-                              else '4fe2114698f1fe5b960c9bdbe72c2be3e8f9e78fc88996c86d7cd095d6684c89')
-            self.assertEqual(hashlib.sha256(before['Panel.qml']).hexdigest(),
-                             admitted_panel)
+            # Panel and icon must belong to the same reviewed release.
+            navigation = p.navigation_module()
+            if line_native:
+                release = navigation.line_release(before['Panel.qml'].decode())
+                self.assertIsNotNone(release)
+                for name, key in (('Main.qml', 'main'), ('Agent.qml', 'agent')):
+                    self.assertEqual(hashlib.sha256(before[name]).hexdigest(), release[key])
+                icon = release['icon']
+            else:
+                self.assertEqual(hashlib.sha256(before['Panel.qml']).hexdigest(),
+                                 '4fe2114698f1fe5b960c9bdbe72c2be3e8f9e78fc88996c86d7cd095d6684c89')
+                icon = navigation.TAILSCALE_ICON_SHA256
             additions.add('AgentsTailscaleIcon.qml')
-            self.assertEqual(hashlib.sha256(after['AgentsTailscaleIcon.qml']).hexdigest(),
-                             '05142bf1863a671c3b6b39f4a2455d556e2a75b4a373aa1a559c36c918aa8329')
+            self.assertEqual(hashlib.sha256(after['AgentsTailscaleIcon.qml']).hexdigest(), icon)
             self.assertIn('AgentsTailscaleIcon {', panel)
             self.assertNotIn('../panels/tailscale', panel)
         self.assertEqual(set(after), set(before) | additions)

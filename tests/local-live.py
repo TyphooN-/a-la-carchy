@@ -29,6 +29,10 @@ class LiveContract(unittest.TestCase):
         second = sampler.observe('m', 'boot:20:888', c.slots(wire(30, 12)), {}, 105)
         self.assertEqual((second['promptTokPerSec'], second['generationTokPerSec']), (4, 2))
         self.assertEqual(second['rateWindowSec'], 5)
+        self.assertEqual(second.get('promptCacheTokens'), 4)
+        partial = wire()
+        del partial[0]['n_prompt_tokens_cache']
+        self.assertIsNone(c.LiveSampler().observe('m', 'worker', c.slots(partial), {}, 105).get('promptCacheTokens'))
         with tempfile.TemporaryDirectory() as td:
             ledger = c.Ledger(Path(td)/'test.db')
             try:

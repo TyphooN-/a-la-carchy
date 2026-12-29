@@ -160,6 +160,7 @@ class LiveSampler:
                   'taskIdentity': [[sid, values[0]] for sid, values in sorted(current.items())],
                   'state': 'processing' if active else 'idle', 'activeRequests': len(active),
                   'slotCount': len(rows), 'contextUsed': total('used'), 'contextCapacity': total('capacity'),
+                  'promptCacheTokens': total('cache'),
                   'rateWindowSec': round(span, 3) if stable else None,
                   'rateScope': 'sampled wall-clock, current slot/tasks', 'slotsState': 'available'}
         for key in ('prompt', 'generation'):
@@ -200,9 +201,12 @@ def engine_metrics(text, identity, now):
     names = {'llamacpp:prompt_tokens_seconds': 'promptTokPerSec',
              'llamacpp:predicted_tokens_seconds': 'generationTokPerSec',
              'llamacpp:requests_processing': 'activeRequests'}
+    optional = {'llamacpp:requests_deferred': 'queuedRequests',
+                'llamacpp:kv_cache_tokens': 'kvCacheTokens',
+                'llamacpp:kv_cache_usage_ratio': 'kvCacheUsageRatio'}
     durations = {'llamacpp:prompt_seconds_total': 'prompt',
                  'llamacpp:tokens_predicted_seconds_total': 'generation'}
-    values, seconds = {}, {}
+    values, seconds, details = {}, {}, {}
     for line in text.splitlines():
         parts = line.split()
         if not parts:
@@ -211,6 +215,19 @@ def engine_metrics(text, identity, now):
             phase = durations[parts[0]]
             # An ambiguous duration invalidates only this phase's fallback.
             seconds[phase] = _metric_number(parts) if phase not in seconds else None
+            continue
+        if parts[0] in optional:
+            # Not all engines expose these. A bad or repeated gauge invalidates
+            # only that detail, never the phase averages or the token ledger.
+            key = optional[parts[0]]
+            number = _metric_number(parts) if key not in details else None
+            details[key] = None
+            if number is not None:
+                if key == 'kvCacheUsageRatio':
+                    if number <= 1:
+                        details[key] = float(number)
+                elif number == number.to_integral_value():
+                    details[key] = int(number)
             continue
         if parts[0] not in names:
             continue
@@ -240,12 +257,12 @@ def engine_metrics(text, identity, now):
             if rate <= MAX_SAFE and round(float(rate), 2) > 0:
                 values[key] = float(rate)
                 fallback.append(phase)
-    if not values:
+    if not values and not any(value is not None for value in details.values()):
         return None
     scope = 'engine averages (worker totals: ' + ', '.join(fallback) + ')' if fallback else 'engine-reported averages'
     return {'contract': 'llamacpp-metrics-summary/1', 'workerIdentity': identity,
             'observedAt': now, 'rateScope': scope + '; not current-task rates',
-            **{key: values.get(key) for key in names.values()}}
+            **{key: values.get(key) for key in names.values()}, **details}
 
 
 def counters(text):

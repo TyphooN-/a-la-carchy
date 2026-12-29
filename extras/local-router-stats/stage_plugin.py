@@ -1480,7 +1480,7 @@ def transform_nested_row_continuity(text):
               width: accountBlock.width
               window: accountBlock.limitRowsByKey[providerKey] || null''')
 
-LIMITS_LIVE_FUNCTIONS = '''  property double localRateNowMs: Date.now()
+LIVE_CLOCK = '''  property double localRateNowMs: Date.now()
   property var localRecentEngineRates: ({})
   readonly property var localRatePublication: {
     for (var i = 0; i < providers.length; i++)
@@ -1504,7 +1504,11 @@ LIMITS_LIVE_FUNCTIONS = '''  property double localRateNowMs: Date.now()
     }
   }
 
-  // a-la-carchy: current-task live consumer
+'''
+
+# Both the managed panel and native LocalStatistics must enforce the same
+# time, worker and task bindings before formatting either kind of rate.
+LIVE_VALIDATION = '''  // a-la-carchy: current-task live consumer
   function localLiveFresh(at, ttl) {
     var now = root.localRateNowMs / 1000
     return typeof at === "number" && isFinite(at) && at > 0 && at <= 253402300799
@@ -1530,7 +1534,7 @@ LIMITS_LIVE_FUNCTIONS = '''  property double localRateNowMs: Date.now()
     return JSON.stringify([worker, pairs])
   }
 
-  function localLiveRate(row, phase, live) {
+  function localLiveRateValue(row, phase, live) {
     var value = row[phase + "TokPerSec"], at = row[phase + "ObservedAt"], span = row[phase + "WindowSec"]
     var identity = localLiveIdentity(row)
     if (row.state !== "processing" || row.slotsState !== "available" || identity === null
@@ -1538,8 +1542,8 @@ LIMITS_LIVE_FUNCTIONS = '''  property double localRateNowMs: Date.now()
         || !localLiveFresh(row.observedAt, live.staleAfterSec) || row.observedAt > live.observedAt
         || !localLiveFresh(at, live.staleAfterSec) || at > row.observedAt
         || typeof span !== "number" || !isFinite(span) || span < 0.1 || span > 30
-        || typeof value !== "number" || !isFinite(value) || value <= 0 || value > 9007199254740991) return "—"
-    return String(Number(value.toFixed(2))) + " tok/s"
+        || typeof value !== "number" || !isFinite(value) || value <= 0 || value > 9007199254740991) return null
+    return value
   }
 
   function localLiveModels(live) {
@@ -1578,6 +1582,13 @@ LIMITS_LIVE_FUNCTIONS = '''  property double localRateNowMs: Date.now()
           || rate <= 0 || rate > 9007199254740991)) return null
     }
     return metrics
+  }
+
+'''
+
+LIMITS_LIVE_FUNCTIONS = LIVE_CLOCK + LIVE_VALIDATION + '''  function localLiveRate(row, phase, live) {
+    var value = localLiveRateValue(row, phase, live)
+    return value === null ? "—" : String(Number(value.toFixed(2))) + " tok/s"
   }
 
   function localEngineKey(row) { return JSON.stringify([row.model, row.workerIdentity]) }

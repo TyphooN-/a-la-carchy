@@ -21,6 +21,27 @@ EMPTY_BUCKETS = (METRICS.replace('1234.5', '0').replace('32.25', '0')
 
 
 class MetricsSummaryTests(unittest.TestCase):
+    def test_optional_queue_and_cache_gauges_do_not_invalidate_rates(self):
+        gauges = '\nllamacpp:requests_deferred 0\nllamacpp:kv_cache_tokens 42\nllamacpp:kv_cache_usage_ratio 0.125'
+        def summary(suffix):
+            return c.engine_metrics(METRICS + suffix, 'fixture:20:888', 100)
+
+        sample = summary(gauges)
+        self.assertEqual(sample.get('queuedRequests'), 0)
+        self.assertEqual(sample.get('kvCacheTokens'), 42)
+        self.assertEqual(sample.get('kvCacheUsageRatio'), 0.125)
+        self.assertEqual(summary('\nllamacpp:requests_deferred 3')['queuedRequests'], 3)
+        for key, metric, value in (('queuedRequests', 'requests_deferred', '0.5'),
+                                   ('kvCacheTokens', 'kv_cache_tokens', '-1'),
+                                   ('kvCacheUsageRatio', 'kv_cache_usage_ratio', '1.1')):
+            for suffix in ('', '\nllamacpp:' + metric + ' ' + value,
+                           '\nllamacpp:' + metric + ' NaN', gauges + '\nllamacpp:' + metric + ' 0'):
+                with self.subTest(key=key, suffix=suffix):
+                    sample = summary(suffix)
+                    self.assertIsNone(sample.get(key))
+                    self.assertEqual(sample['generationTokPerSec'], 32.25)
+                    self.assertEqual(sample['activeRequests'], 1)
+
     def test_metrics_summary_survives_slot_refusal_without_extra_requests(self):
         def worker(model, pid, for_slots=False):
             if for_slots:
