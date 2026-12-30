@@ -2,7 +2,22 @@
 
 Local privacy review and conservative debloating for Omarchy. Stage changes in a terminal checklist, review their effects together, and apply only after confirmation. The tool does not promise anonymity or total privacy.
 
-**Compatibility reference:** Omarchy `quattro` at [`ac7ea1ea12fe`](https://github.com/omacom/omarchy/commit/ac7ea1ea12feaaa77a281d6e1aa79fe29b60b258), the official development branch captured for this build. The older literal `dev` branch is not the target. See the [feature audit](docs/quattro-current-audit.md) for the verified interfaces and their limits.
+**Compatibility references:** The [terminal feature audit](docs/quattro-current-audit.md) covers Omarchy `quattro` at [`ac7ea1ea12fe`](https://github.com/omacom/omarchy/commit/ac7ea1ea12feaaa77a281d6e1aa79fe29b60b258). The [read-only review catalog](docs/ADRs/0004-change-detection.md) uses `3bb404595` for package and launcher comparisons. Neither identifies your installed revision. Updating the catalog does not expand the list of allowed package changes.
+
+## See what changed
+
+[A La Carchy Review](native/README.md) is an optional Qt Quick window. Open it before an update, then press **R** to rescan and **C** to see differences. **U** shows checks that could not be verified. Closing the window discards the opening scan. The window cannot apply changes or clear history.
+
+For a comparison across restarts, use a new private file in a directory you own. With the Rust binary on `PATH`:
+
+```sh
+(umask 077; set -C; a-la-carchy review > before.json)
+# After the update, choose the JSON comparison or the optional window:
+a-la-carchy review --compare < before.json
+a-la-carchy-review --compare < before.json
+```
+
+Only a plain `review` snapshot can serve as a baseline. Keep it private: it includes installed-app and privacy choices, though not history contents or launcher URLs. A missing or unreadable setting is not proof that recording stopped. See the [checks, limits and build instructions](native/README.md).
 
 ## Review and apply
 
@@ -13,7 +28,7 @@ cargo run --locked -- scan --details
 cargo run --locked
 ```
 
-The locked build uses `rustix` for Linux filesystem and UID checks, Serde/JSON and Base64 for legacy records, and `sha2` to check the Folio package's SHA-256 digests. Add `--offline` after `--locked` if the locked crates are already cached. The running utility does not download packages or contact the network during scans.
+The locked build uses `rustix` for Linux filesystem and UID checks, Serde/JSON and Base64 for structured records, and `sha2` to check Folio package and launcher digests. Add `--offline` after `--locked` if the locked crates are already cached. The running utility does not download packages or contact the network during scans.
 
 In an ANSI terminal, the second command opens the checklist. Use Tab or Left/Right to move between categories, Up/Down to move within a category, and Space to toggle each action. `[X]` means staged; `[ ]` means leave it alone. `D` opens read-only details, `S` saves your choices without applying them, and `Q` quits. Without a terminal the program runs a scan.
 
@@ -52,6 +67,7 @@ If an earlier test build saved a launcher action in `selections.json`, this rele
 
 ```text
 a-la-carchy scan [--details]
+a-la-carchy review [--compare]
 a-la-carchy profile preview|apply
 a-la-carchy passwords
 a-la-carchy clipboard
@@ -101,6 +117,6 @@ The detailed scan separates four running kernel values from their fixed legacy A
 - [Omarchy privacy and security source review](docs/omarchy-privacy-audit.md)
 - [Recover settings from an older install](LEGACY.md). Keep unresolved journals and the original checkout. The standalone recovery controllers still own legacy indexing and hardening writes. The Rust binary never runs them.
 - [Agents clone](extras/agents-clone/README.md) and [Supersonic widget](extras/supersonic/README.md) remain separate integrations, not checklist actions.
-- [Future repository rename decision](docs/adr/0001-rename-to-tinfoilcarchy.md). The current name stays in use until the rewrite is accepted.
+- [Architecture decisions](docs/ADRs/README.md): native review, upstream ownership, change detection and the [pending rename](docs/adr/0001-rename-to-tinfoilcarchy.md). The current name stays in use until the rewrite is accepted.
 
-License: public domain, as in the legacy project.
+The Rust configurator remains public domain. The optional Qt window, including its Omarchy starter files, is [MIT-licensed](native/LICENSE).

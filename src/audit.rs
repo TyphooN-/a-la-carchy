@@ -34,7 +34,7 @@ const EXTENSIONS: &[(&str, &str)] = &[
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Presence {
+pub(crate) enum Presence {
     Present,
     Absent,
     Unknown,
@@ -48,13 +48,13 @@ struct ClipboardConfig {
     disabled_plugins: Vec<String>,
 }
 
-enum ClipboardPolicy {
+pub(crate) enum ClipboardPolicy {
     NoConfig,
     NotDisabled,
     Disabled,
 }
 
-fn saved_clipboard_policy() -> Option<ClipboardPolicy> {
+pub(crate) fn saved_clipboard_policy() -> Option<ClipboardPolicy> {
     let uid = rustix::process::getuid();
     if uid != rustix::process::geteuid() {
         return None;
@@ -101,7 +101,7 @@ pub(crate) fn xdg_at(home: &Path, custom: Option<&Path>, default: &str) -> Optio
     (normal_absolute(&root) && root != home && root.starts_with(home)).then_some(root)
 }
 
-fn home_root(key: Option<&str>, default: &str) -> Option<PathBuf> {
+pub(crate) fn home_root(key: Option<&str>, default: &str) -> Option<PathBuf> {
     let home = env::var_os("HOME").map(PathBuf::from)?;
     let custom = key.and_then(env::var_os).map(PathBuf::from);
     xdg_at(&home, custom.as_deref(), default)
@@ -161,7 +161,7 @@ fn presence(path: &Path, expect_directory: bool) -> Presence {
     Presence::Unknown
 }
 
-fn check_data(root: Option<&Path>, suffix: &str, dir: bool) -> Presence {
+pub(crate) fn check_data(root: Option<&Path>, suffix: &str, dir: bool) -> Presence {
     root.map_or(Presence::Unknown, |p| presence(&p.join(suffix), dir))
 }
 
@@ -174,32 +174,39 @@ fn show_presence(out: &mut impl Write, label: &str, result: Presence) -> io::Res
     writeln!(out, "  {state:7} {label}: {detail}")
 }
 
-fn clipboard_storage(out: &mut impl Write) -> io::Result<bool> {
+pub(crate) fn clipboard_locations() -> [(&'static str, &'static str, Presence); 3] {
     let fixed_state = home_root(None, ".local/state");
     let state = home_root(Some("XDG_STATE_HOME"), ".local/state");
     // Only the text-history path is fixed regardless of XDG_STATE_HOME.
-    let mut all_known = true;
-    for (label, root, suffix, directory) in [
+    [
         (
+            "clipboard.history",
             "Omarchy clipboard history file",
             fixed_state.as_deref(),
             "omarchy/clipboard-history.json",
             false,
         ),
         (
+            "clipboard.images",
             "Omarchy clipboard image directory",
             state.as_deref(),
             "omarchy/clipboard-images",
             true,
         ),
         (
+            "clipboard.open",
             "Omarchy clipboard opened-copy directory",
             state.as_deref(),
             "omarchy/clipboard-open",
             true,
         ),
-    ] {
-        let result = check_data(root, suffix, directory);
+    ]
+    .map(|(id, label, root, suffix, dir)| (id, label, check_data(root, suffix, dir)))
+}
+
+fn clipboard_storage(out: &mut impl Write) -> io::Result<bool> {
+    let mut all_known = true;
+    for (_, label, result) in clipboard_locations() {
         show_presence(out, label, result)?;
         all_known &= result != Presence::Unknown;
     }
@@ -433,7 +440,7 @@ fn details(out: &mut impl Write, pkgs: Option<&Packages>) -> io::Result<()> {
         if pkgs.contains_key("folio") {
             writeln!(
                 out,
-                "  Review  Folio is installed; see a-la-carchy recents check-folio"
+                "  Review  Folio is installed; see a-la-carchy review for saved choices, not live recording"
             )?;
         }
         if pkgs.contains_key("google-chrome") || pkgs.contains_key("chromium") {

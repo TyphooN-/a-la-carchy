@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=A La Carchy Review
+Name[da]=A La Carchy Privatlivstjek
+Comment=Review local Omarchy privacy choices and application changes
+Comment[da]=Gennemgå lokale privatlivsvalg og ændringer i programmer på Omarchy
+Exec=a-la-carchy-review
+Icon=a-la-carchy-review
+Terminal=false
+Categories=Utility;
+Keywords=Omarchy;Privacy;History;Preinstalls;Review;
+StartupWMClass=a-la-carchy-review

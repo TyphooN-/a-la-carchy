@@ -4,6 +4,7 @@ Baseline: A La Carchy `11dfccb7aa33ae94634286d4edba821288557e99`; original compa
 
 ## Present Rust surface
 
+- `review` and `review --compare`: [local JSON snapshots and an optional Qt window](../native/README.md). The newer review catalog is separate from the package allowlist. Folio rows describe saved preferences only, not runtime behavior or support for legacy writes. No Qt dependency is needed for the CLI.
 - `scan` and `scan --details`: exact package names, selected path-presence checks without reading history, and four bounded runtime sysctl checks. `clipboard` separately reviews the saved plugin selection and stock clipboard paths without affecting capture. Missing or unreadable information is not a pass.
 - `plan` and `apply`: KeePassXC from configured Arch `extra`, remove explicitly recognized 1Password package IDs only after replacement and vault readiness, and remove individual stock optional apps if Pacman confirms the exact list without a dependency cascade. The actual CLI, not a legacy script, owns these flows.
 - Checklist and `profile preview|apply`: stage the fixed action set across categories. The private version-1 `selections.json` reopens prior supported choices without executing them. Old launcher rows with `null` are accepted as inert; a saved Hide/Restore action blocks use of the profile before batch preview or apply. Review all selected operations before applying; there is no automatic rollback. Keep purge separate from recording and order it last when both are selected.

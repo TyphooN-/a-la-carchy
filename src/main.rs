@@ -14,6 +14,7 @@ mod packages;
 mod privacy_journal;
 mod profile;
 mod recents;
+mod review;
 mod shortcut;
 mod signal;
 mod webapps;
@@ -35,6 +36,7 @@ const VAULT_NEXT: &str = "Next: open your KeePassXC vault and check recovery acc
 enum Action {
     Start,
     Scan(bool),
+    Review(bool),
     Profile(bool),
     Passwords,
     Plan(Request),
@@ -62,6 +64,8 @@ fn parse(args: &[&str]) -> Result<Action, &'static str> {
         [] => Action::Start,
         ["scan"] => Action::Scan(false),
         ["scan", "--details"] => Action::Scan(true),
+        ["review"] => Action::Review(false),
+        ["review", "--compare"] => Action::Review(true),
         ["profile", "preview"] => Action::Profile(false),
         ["profile", "apply"] => Action::Profile(true),
         ["passwords"] => Action::Passwords,
@@ -76,7 +80,7 @@ fn parse(args: &[&str]) -> Result<Action, &'static str> {
         ["recents", "check-folio"] => Action::FolioCheck,
         ["recents", ..] => {
             return Err(
-                "Use recents plan restore, recents plan stop, or recents plan purge to preview; omit plan to confirm. Use recents check-folio for package support.",
+                "Use recents plan restore, recents plan stop, or recents plan purge to preview; omit plan to confirm. Use recents check-folio for the legacy Folio manifest.",
             );
         }
         ["thumbnails", "plan", "restore"] => Action::ThumbnailRestorePreview,
@@ -158,6 +162,14 @@ fn help(out: &mut impl Write) -> io::Result<()> {
     )?;
     writeln!(
         out,
+        "  a-la-carchy review                Print a read-only JSON snapshot"
+    )?;
+    writeln!(
+        out,
+        "  a-la-carchy review --compare      Compare a prior JSON snapshot from stdin"
+    )?;
+    writeln!(
+        out,
         "  a-la-carchy profile preview      Review saved choices; no changes"
     )?;
     writeln!(
@@ -210,7 +222,7 @@ fn help(out: &mut impl Write) -> io::Result<()> {
     )?;
     writeln!(
         out,
-        "  a-la-carchy recents check-folio              Check Folio package support"
+        "  a-la-carchy recents check-folio              Check the legacy Folio manifest"
     )?;
     writeln!(
         out,
@@ -767,6 +779,13 @@ fn run(action: Action) -> Result<u8, Failure> {
                 )?;
             }
             Ok(if inventory.is_ok() { 0 } else { FAILED })
+        }
+        Action::Review(compare) => {
+            if compare && stdin.is_terminal() {
+                return Err(Fault("Redirect a previous review snapshot into stdin.".into()).into());
+            }
+            review::write(&mut out, &pm, compare.then_some(stdin))?;
+            Ok(0)
         }
         Action::Profile(apply) => batch::profile(&mut out, apply),
         Action::Passwords => {

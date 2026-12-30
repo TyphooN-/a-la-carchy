@@ -101,7 +101,7 @@ fn supported(bytes: &[u8]) -> bool {
 enum Entry {
     Missing,
     Other,
-    Web,
+    Web(Vec<u8>),
 }
 
 pub struct Launchers {
@@ -140,12 +140,33 @@ impl Launchers {
     fn read(&self, name: &str) -> Result<Entry, Error> {
         match localfs::read_at(&self.fd, OsStr::new(name), self.uid, FILE_LIMIT) {
             Ok(localfs::Entry::Missing) => Ok(Entry::Missing),
-            Ok(localfs::Entry::File(snapshot)) if supported(&snapshot.value) => Ok(Entry::Web),
+            Ok(localfs::Entry::File(snapshot)) if supported(&snapshot.value) => {
+                Ok(Entry::Web(snapshot.value))
+            }
             Ok(_) => Ok(Entry::Other),
             Err(Errno::STALE) => Err(Error(
                 "A launcher changed during inspection. Review it again.",
             )),
             Err(_) => Err(Error("A launcher could not be read safely.")),
+        }
+    }
+
+    pub(crate) fn compare(&self, name: &str, digest: &str) -> &'static str {
+        use sha2::{Digest, Sha256};
+        let active = self.read(&format!("{name}{ACTIVE}"));
+        let stash = self.read(&format!("{name}{STASH}"));
+        match (active, stash) {
+            (Ok(Entry::Missing), Ok(Entry::Missing)) => "Absent",
+            (Ok(Entry::Web(bytes)), Ok(Entry::Missing)) => {
+                if format!("{:x}", Sha256::digest(bytes)) == digest {
+                    "Matches stock"
+                } else {
+                    "Different"
+                }
+            }
+            (Ok(Entry::Missing), Ok(Entry::Web(_))) => "Set aside",
+            (Ok(Entry::Web(_)), Ok(Entry::Web(_))) => "Conflict",
+            _ => "Unknown",
         }
     }
 
@@ -174,9 +195,9 @@ impl Launchers {
             let a = self.read(&format!("{name}{ACTIVE}"))?;
             let b = self.read(&format!("{name}{STASH}"))?;
             let state = match (a, b) {
-                (Entry::Web, Entry::Missing) => State::Available,
-                (Entry::Missing, Entry::Web) => State::SetAside,
-                (Entry::Web, _) | (_, Entry::Web) => State::Conflict,
+                (Entry::Web(_), Entry::Missing) => State::Available,
+                (Entry::Missing, Entry::Web(_)) => State::SetAside,
+                (Entry::Web(_), _) | (_, Entry::Web(_)) => State::Conflict,
                 _ => continue,
             };
             rows.push((name, state));
