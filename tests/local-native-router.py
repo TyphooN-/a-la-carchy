@@ -28,12 +28,16 @@ const vm = require('node:vm')
 const [source, cases] = JSON.parse(require('node:fs').readFileSync(0, 'utf8'))
 const functions = source.slice(source.indexOf('  function numeric('), source.lastIndexOf('\n}'))
 const key = k => k.replace('agents.router.', '')
-const ctx = vm.createContext({Commons: {I18n: {t:key, tn:key, formatNumber:String}}})
+const formatNumber = (value, digits) => digits === undefined ? String(value) : value.toFixed(digits)
+const ctx = vm.createContext({Commons: {I18n: {t:key, tn:key, formatNumber}}, localRecentEngineRates:{}})
 ctx.root = ctx
 vm.runInContext('String.prototype.arg = function(v) {return this + ":" + v}\n' + functions, ctx)
 console.log(JSON.stringify(cases.map(([provider, at]) => {
   ctx.nowMs = at * 1000
-  ctx.provider = provider
+  if (provider) {
+    ctx.provider = provider
+    if (ctx.localRememberEngineRates) ctx.localRecentEngineRates = ctx.localRememberEngineRates(provider)
+  }
   return ctx.formatStatus()
 })))
 '''
@@ -83,6 +87,54 @@ class NativeRouter(unittest.TestCase):
         self.assertIn('observed:0:0:0', expired)
         self.assertNotRegex(expired, 'idle|processing|generation:|prompt:')
 
+    def test_busy_worker_without_timing_keeps_speed_labels_but_not_fake_values(self):
+        empty = self.record(fixture.METRICS.replace('1234.5', '0').replace('32.25', '0'))
+        status, expired = self.render((empty, 100), (None, 130))
+        self.assertIn('requests:1:—:—', status)
+        self.assertIn('generation:— · prompt:—', status)
+        self.assertNotIn('averages', status)
+        self.assertNotRegex(expired, 'generation:|prompt:')
+
+    def test_brief_empty_scrapes_retain_each_average_only_for_its_original_minute(self):
+        first = self.record()
+        blank = fixture.METRICS.replace('1234.5', '0').replace('32.25', '0')
+        generation = self.record(blank.replace('predicted_tokens_seconds 0', 'predicted_tokens_seconds 40'), 110)
+        gaps = [(self.record(blank, at), at) for at in (125, 145, 159)]
+        initial, updated, *rest = self.render((first, 100), (generation, 110), *gaps,
+                                              (None, 160), (None, 170), (None, 189))
+        self.assertIn('generation:32.25 · prompt:1234.5', initial)
+        for status in [updated, *rest[:3]]:
+            self.assertIn('generation:40 · prompt:1234.5', status)
+            self.assertEqual(status.count('averages'), 1)
+        self.assertIn('generation:40 · prompt:—', rest[3])
+        self.assertNotIn('prompt:1234.5', rest[3])
+        self.assertIn('generation:— · prompt:—', rest[4])
+        self.assertIn('stale', rest[5])
+        self.assertNotRegex(rest[5], 'generation:|prompt:')
+
+    def test_worker_change_unload_and_invalid_samples_drop_both_cached_phases(self):
+        first = self.record()
+        blank = self.record(fixture.METRICS.replace('1234.5', '0').replace('32.25', '0'), 105)
+        for reset in ('unload', 'alias', 'worker', 'invalid', 'future'):
+            with self.subTest(reset=reset):
+                gap = copy.deepcopy(blank)
+                live = gap['localLive']
+                row = live['models'][0]
+                if reset == 'unload':
+                    live['models'] = []
+                elif reset == 'alias':
+                    row['model'] = 'replacement'
+                elif reset == 'worker':
+                    row['workerIdentity'] = row['engineMetrics']['workerIdentity'] = 'other'
+                elif reset == 'invalid':
+                    row['engineMetrics']['workerIdentity'] = 'mismatch'
+                else:
+                    live['observedAt'] = 111
+                statuses = self.render((first, 100), (gap, 105), (blank, 110))
+                self.assertIn('prompt:1234.5', statuses[0])
+                for status in statuses[1:]:
+                    self.assertNotRegex(status, 'generation:32|prompt:1234|averages')
+
     def test_missing_activity_is_not_idle_and_bad_bindings_cannot_renew_a_rate(self):
         record = self.record()
         row = record['localLive']['models'][0]
@@ -94,8 +146,8 @@ class NativeRouter(unittest.TestCase):
             bad['localLive']['models'][0]['engineMetrics'][field] = value
             invalid.append((bad, 104))
         partial, *refused = self.render((record, 104), *invalid)
-        self.assertIn('generation:32.25', partial)
-        self.assertNotRegex(partial, 'idle|loaded:1:0|prompt:')
+        self.assertIn('generation:32.25 · prompt:—', partial)
+        self.assertNotRegex(partial, r'idle|loaded:1:0|prompt:\d')
         for text in refused:
             self.assertNotRegex(text, 'idle|loaded:1:0|generation:|averages')
             self.assertIn('observed:0:0:0', text)
@@ -106,12 +158,25 @@ class NativeRouter(unittest.TestCase):
         row['engineMetrics'] = c.engine_metrics(fixture.METRICS, row['workerIdentity'], 110)
         now, later = self.render((record, 110), (record, 135))
         self.assertIn('generation:2 · prompt:4', now)
-        self.assertIn('context:30:4096:4', now)
+        self.assertIn('context:30:4.1K:4', now)
         self.assertNotIn('averages', now)
         self.assertIn('generation:2', later)
         self.assertIn('averages', later)
         self.assertIn('prompt:1234.5', later)
         self.assertNotRegex(later, 'generation:32|prompt:4')
+
+    def test_week_and_cache_use_compact_counts_without_scaling_throughput_or_samples(self):
+        record = self.record(fixture.METRICS + '\nllamacpp:kv_cache_tokens 65536')
+        week = record['calendarWeek']
+        week.update(totalTokens=27526307, inputTokens=27274980, outputTokens=251327, samples=1024)
+        status, = self.render((record, 104))
+        self.assertIn('observed:27.5M:27.3M:251.3K', status)
+        self.assertIn('occupancy:65.5K', status)
+        self.assertIn('prompt:1234.5', status)
+        self.assertIn('samples:1024', status)
+        week.update(totalTokens=1_004_000_000_000, inputTokens=1_000_000_000_000, outputTokens=4_000_000_000)
+        status, = self.render((record, 104))
+        self.assertIn('observed:1.0T:1.0T:4.0B', status)
 
     def test_measured_zero_and_optional_cache_values_survive_missing_slot_details(self):
         record = self.record(fixture.METRICS + '\nllamacpp:requests_deferred 0'

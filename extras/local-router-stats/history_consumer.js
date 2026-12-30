@@ -539,7 +539,11 @@ function selectDatedHistory(report, local, clock, options, nowMs) {
         help:'Dated windows use the shared clock. Cloud is sampled canonical deltas; Local is sampled evaluated input + output. Missing is unknown, 0 is measured. + is a lower bound. Undated snapshots are not lifetime usage.'};
     try {
         requireHistory(typeof nowMs==='number' && isFinite(nowMs));
-        var data=report && report.data ? report.data : null;
+        // Scope the inputs before counting coverage. An unselected source is
+        // not a missing measurement, and cannot make the other scope partial.
+        var mode=options && options.mode!==undefined ? options.mode : 'combined';
+        var includeCloud=mode!=='local';
+        var data=includeCloud && report && report.data ? report.data : null;
         if (data) {
             // The last admitted observation can go stale even without a calendar
             // lease, a Local roll-up, or any further change to the history file.
@@ -568,12 +572,13 @@ function selectDatedHistory(report, local, clock, options, nowMs) {
         var metric=options.metric===undefined?'total_tokens':options.metric;
         var grain=options.grain===undefined?'day':options.grain;
         requireHistory(fields.indexOf(metric)>=0 && grains.indexOf(grain)>=0
-            && (options.mode===undefined || options.mode==='combined'));
-        out.metric=metric;out.grain=grain;
+            && ['combined','local','cloud'].indexOf(mode)>=0);
+        out.metric=metric;out.grain=grain;out.mode=mode;
         out.undatedCloud.metric=metric;out.recordedCloud.metric=metric;
         if (data) requireHistory(data.timezone===zone);
         var cloudKnown=!!data, cloudSources=data?data.sources.length:0;
-        out.coverage={cloudKnown:cloudKnown,sourcePopulationKnown:cloudKnown};
+        var populationKnown=!includeCloud || cloudKnown;
+        out.coverage={cloudKnown:cloudKnown,sourcePopulationKnown:populationKnown};
         var indexed={day:Object.create(null),week:Object.create(null),month:Object.create(null),year:Object.create(null)};
         if (data) {
             var snapshot=0, recorded=0, measured=0;
@@ -596,7 +601,8 @@ function selectDatedHistory(report, local, clock, options, nowMs) {
         }
         // Invalid optional Local input is withheld as a whole, not partially summed.
         var dates=Object.create(null), localValid=false;
-        if (metric==='total_tokens' && clock.localCalendarAligned && local && local.id==='local'
+        var localSources=mode!=='cloud' && metric==='total_tokens'?1:0;
+        if (localSources && clock.localCalendarAligned && local && local.id==='local'
             && local.readOnly===true && local.hasLocalStats===true) {
             try {
                 requireHistory(Array.isArray(local.recentDays) && local.recentDays.length<=366);
@@ -618,19 +624,19 @@ function selectDatedHistory(report, local, clock, options, nowMs) {
                 if (value===null) continue;
                 cloudValue=plus(cloudValue,value);cloudCount++;cloudPartial=cloudPartial || cell.partial===true;
             }
-            var localValue=0, recordedDays=0, localSources=metric==='total_tokens'?1:0;
+            var localValue=0, recordedDays=0;
             var elapsed=elapsedPeriodDays(key,name,clock.keys.day);
             if (localValid) for (var d=0;d<dateKeys.length;d++) {
                 var day=dateKeys[d], periodKey=name==='day'?day:name==='week'?mondayOf(day):day.slice(0,name==='month'?7:4);
                 if (periodKey===key) {localValue=plus(localValue,dates[day]);recordedDays++;}
             }
-            var cloud={value:cloudCount?cloudValue:null,sources:cloudKnown?cloudSources:null,
-                knownSources:cloudCount,partial:!cloudKnown || cloudPartial || cloudCount<cloudSources};
+            var cloud={value:cloudCount?cloudValue:null,sources:populationKnown?cloudSources:null,
+                knownSources:cloudCount,partial:!populationKnown || cloudPartial || cloudCount<cloudSources};
             var sampled={value:recordedDays?localValue:null,sources:localSources,knownSources:recordedDays?1:0,
                 recordedDays:recordedDays,elapsedDays:elapsed,partial:localSources>0 && recordedDays<elapsed};
             var known=cloudCount+sampled.knownSources;
             return {key:key,grain:name,value:known?plus(cloudCount?cloudValue:0,recordedDays?localValue:0):null,
-                cloud:cloud,local:sampled,known:known,knownSources:known,sources:cloudKnown?cloudSources+localSources:null,
+                cloud:cloud,local:sampled,known:known,knownSources:known,sources:populationKnown?cloudSources+localSources:null,
                 partial:cloud.partial || sampled.partial,lowerBound:true,series:[]};
         }
         var current={};

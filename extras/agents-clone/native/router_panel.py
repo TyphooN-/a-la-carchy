@@ -5,7 +5,21 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'local-router-stats'))
-from stage_plugin import LIVE_VALIDATION, replace_once
+from stage_plugin import LIVE_ENGINE_MEMORY, LIVE_VALIDATION, replace_once
+
+
+# Emit the same locale-aware format for the bar, calendar and router. Promote
+# a rounded 1000.0 to the next unit, without rounding any accounting inputs.
+TOKEN_FORMAT = '''  function formatTokenCount(n) {
+    if (!Number.isSafeInteger(n) || n < 0) return "—"
+    if (n < 1000) return I18n.formatNumber(n)
+    var unit = 0, divisor = 1000
+    while (unit < 3 && n >= 999.95 * divisor) {
+      unit++
+      divisor *= 1000
+    }
+    return I18n.formatNumber(Math.round(n / (divisor / 10)) / 10, 1) + "KMBT"[unit]
+  }'''
 
 
 MANAGED = '''  function routerCount(value) {
@@ -13,16 +27,20 @@ MANAGED = '''  function routerCount(value) {
   }
 
   function routerRates(lines, row, live, metrics) {
-    var tasks = [], averages = []
+    var tasks = [], averages = [], measured = false
     for (var phase of ["generation", "prompt"]) {
-      var task = localLiveRateValue(row, phase, live)
-      var rate = task !== null ? task : metrics && metrics[phase + "TokPerSec"]
-      if (!numeric(rate) || rate <= 0) continue
       var label = phase === "generation" ? Commons.I18n.t("agents.router.generation") : Commons.I18n.t("agents.router.prompt")
+      var task = localLiveRateValue(row, phase, live)
+      var rate = task !== null ? task : metrics && localEngineRateValue(row, metrics, phase)
+      if (!numeric(rate) || rate <= 0) {
+        if (metrics) averages.push(label.arg("—"))
+        continue
+      }
       var rounded = Number(rate.toFixed(2))
       var text = label.arg(valueText(rounded || rate))
       if (task === null) {
         averages.push(text)
+        measured = true
         continue
       }
       // A retained prompt rate may predate the latest generation sample.
@@ -34,7 +52,8 @@ MANAGED = '''  function routerCount(value) {
       lines.push(group.labels.join(" · "))
       lines.push(Commons.I18n.t("agents.router.sampled").arg(valueText(group.span)))
     }
-    if (averages.length) lines.push(Commons.I18n.t("agents.router.averages"), averages.join(" · "))
+    if (measured) lines.push(Commons.I18n.t("agents.router.averages"))
+    if (averages.length) lines.push(averages.join(" · "))
   }
 
   function managedRouterLines(live) {
@@ -64,12 +83,12 @@ MANAGED = '''  function routerCount(value) {
           .arg(routerCount(metrics && metrics.queuedRequests)).arg(routerCount(slots ? row.slotCount : null)))
       routerRates(lines, row, live, metrics)
       if (slots && (numeric(row.contextUsed) || numeric(row.contextCapacity) || numeric(row.promptCacheTokens)))
-        lines.push(Commons.I18n.t("agents.router.context").arg(routerCount(row.contextUsed))
-          .arg(routerCount(row.contextCapacity)).arg(routerCount(row.promptCacheTokens)))
+        lines.push(Commons.I18n.t("agents.router.context").arg(formatTokenCount(row.contextUsed))
+          .arg(formatTokenCount(row.contextCapacity)).arg(formatTokenCount(row.promptCacheTokens)))
       if (metrics) {
         var ratio = metrics.kvCacheUsageRatio
         var percent = numeric(ratio) && ratio <= 1 ? Commons.I18n.formatNumber(ratio * 100, 1) + "%" : ""
-        var tokens = routerCount(metrics.kvCacheTokens)
+        var tokens = formatTokenCount(metrics.kvCacheTokens)
         if (tokens !== "—" || percent)
           lines.push(Commons.I18n.t("agents.router.occupancy").arg(tokens === "—" ? percent : tokens + (percent ? " · " + percent : "")))
       }
@@ -86,14 +105,24 @@ def render(text, *, separate_heading=False):
     """Keep the native formatter for stock observations and the shared week footer."""
     if separate_heading:
         text = replace_once(text, 'var lines = [Commons.I18n.t("agents.router.title")]', 'var lines = []')
+    for field in ('week.totalTokens', 'week.inputTokens', 'week.outputTokens', 'model.contextUsed',
+                  'model.contextCapacity', 'model.promptCacheTokens', 'model.kvCacheTokens'):
+        text = replace_once(text, f'valueText({field})', f'formatTokenCount({field})')
     # Managed weeks do not include native sample counters or a last-sample time.
     text = replace_once(text, '        + " · " + Commons.I18n.tn("agents.router.samples", week.samples).arg(valueText(week.samples)))',
                         '        + (numeric(week.samples) ? " · " + Commons.I18n.tn("agents.router.samples", week.samples).arg(valueText(week.samples)) : ""))')
     text = replace_once(text, '      lines.push(Commons.I18n.t("agents.router.lastSample")',
                         '      if (numeric(week.lastSampleAt)) lines.push(Commons.I18n.t("agents.router.lastSample")')
+    text = replace_once(text, '  onProviderChanged: if (provider) nowMs = Date.now()', '''  property var localRecentEngineRates: ({})
+  onProviderChanged: {
+    nowMs = Date.now()
+    localRecentEngineRates = localRememberEngineRates(provider)
+  }''')
     anchor = '  function formatStatus() {'
-    checks = replace_once(LIVE_VALIDATION, 'root.localRateNowMs', 'root.nowMs')
-    text = replace_once(text, anchor, checks + MANAGED + anchor)
+    checks = ''.join(replace_once(part, 'root.localRateNowMs', 'root.nowMs')
+                     for part in (LIVE_VALIDATION, LIVE_ENGINE_MEMORY))
+    formatter = TOKEN_FORMAT.replace('I18n.', 'Commons.I18n.')
+    text = replace_once(text, anchor, formatter + '\n\n' + checks + MANAGED + anchor)
     return replace_once(text, '    } else {\n      lines.push(activityText(live.status))', '''    } else if (live.contract === "local-task-rates/1") {
       lines = lines.concat(managedRouterLines(live))
     } else {

@@ -1586,12 +1586,9 @@ LIVE_VALIDATION = '''  // a-la-carchy: current-task live consumer
 
 '''
 
-LIMITS_LIVE_FUNCTIONS = LIVE_CLOCK + LIVE_VALIDATION + '''  function localLiveRate(row, phase, live) {
-    var value = localLiveRateValue(row, phase, live)
-    return value === null ? "—" : String(Number(value.toFixed(2))) + " tok/s"
-  }
-
-  function localEngineKey(row) { return JSON.stringify([row.model, row.workerIdentity]) }
+# Shared by the managed and native views. A new activity sample is not a new
+# speed measurement; keep the original clock separately for each phase.
+LIVE_ENGINE_MEMORY = '''  function localEngineKey(row) { return JSON.stringify([row.model, row.workerIdentity]) }
 
   function localEnginePhaseFresh(value) {
     var now = root.localRateNowMs / 1000
@@ -1626,13 +1623,25 @@ LIMITS_LIVE_FUNCTIONS = LIVE_CLOCK + LIVE_VALIDATION + '''  function localLiveRa
     return next
   }
 
-  function localEngineRate(row, metrics, phase) {
+  function localEngineRateValue(row, metrics, phase) {
     var value = metrics[phase + "TokPerSec"]
-    if (value !== null) return String(Number(value.toFixed(2))) + " tok/s"
+    if (value !== null) return value
     var cached = (root.localRecentEngineRates || ({}))[localEngineKey(row)]
     var prior = cached ? cached[phase] : null
     return localEnginePhaseFresh(prior) && prior.observedAt <= metrics.observedAt
-      ? String(Number(prior.value.toFixed(2))) + " tok/s" : "—"
+      ? prior.value : null
+  }
+
+'''
+
+LIMITS_LIVE_FUNCTIONS = LIVE_CLOCK + LIVE_VALIDATION + LIVE_ENGINE_MEMORY + '''  function localLiveRate(row, phase, live) {
+    var value = localLiveRateValue(row, phase, live)
+    return value === null ? "—" : String(Number(value.toFixed(2))) + " tok/s"
+  }
+
+  function localEngineRate(row, metrics, phase) {
+    var value = localEngineRateValue(row, metrics, phase)
+    return value === null ? "—" : String(Number(value.toFixed(2))) + " tok/s"
   }
 
   function localLiveText(p) {

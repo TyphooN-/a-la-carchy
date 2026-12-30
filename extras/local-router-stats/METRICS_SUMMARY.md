@@ -55,9 +55,12 @@ Use this file before versioning the clone's QML directory. This step does not
 install the widget, change the stock collector or read a live account.
 The adapter prefers valid task measurements per phase. When slots are not
 available, it can still show measured activity and labeled engine averages,
-including on idle workers. A dash means no measurement. Slot counts, context
-and prompt reuse require actual slot observations. A stale sample cannot
-replace a live rate or erase the recorded week.
+including on idle workers. As in the managed view, a fresh but empty phase
+can reuse that model and worker's last measured average for less than 60
+seconds. The two phases expire independently. A dash means no measurement.
+Slot counts, context and prompt reuse require actual slot observations. A
+stale sample cannot replace a live rate or erase the recorded week. Token
+counts use decimal K/M/B/T; speeds remain in tokens per second.
 
 The native model-mix hero excludes Local by design. Its mostly-model phrase now
 says `Cloud history`, rather than implying that it describes the whole current

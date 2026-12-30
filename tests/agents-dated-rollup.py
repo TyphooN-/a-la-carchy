@@ -104,6 +104,27 @@ console.log(JSON.stringify(typeof selectDatedHistory === 'function'
 
 
 class DatedTests(unittest.TestCase):
+    def test_source_filters_recompute_every_summary_bar_maximum_and_coverage(self):
+        data = FIXTURE.projected()
+        local = local_days(('2024-02-26', 800), ('2024-02-27', 0), ('2024-02-29', 9))
+        for grain in ('day', 'week', 'month', 'year'):
+            combined = query(data, local, options={'grain': grain})
+            for mode in ('local', 'cloud'):
+                view = query(data, local, options={'mode': mode, 'grain': grain})
+                self.assertFalse(view['selectionError'], (mode, grain))
+                self.assertEqual(view['mode'], mode)
+                self.assertEqual(view['bars'][-1], view['periods'][grain])
+                for key in ('bars', 'summaries'):
+                    for cell, original in zip(view[key], combined[key], strict=True):
+                        self.assertEqual(cell['key'], original['key'])
+                        for field in ('value', 'partial', 'sources', 'knownSources'):
+                            self.assertEqual(cell[field], original[mode][field], (mode, field, grain))
+                self.assertEqual(view['maximum'], max(c[mode]['value'] or 0 for c in combined['bars']))
+                self.assertEqual(view['sources'], combined['sources'] if mode == 'cloud' else [])
+        self.assertIsNone(query(data, None, options={'mode': 'local'})['periods']['day']['value'])
+        self.assertIsNone(query(None, local, options={'mode': 'cloud'})['periods']['day']['value'])
+        self.assertIsNone(query(data, local, options={'mode':'local', 'metric':'prompt_tokens'})['periods']['day']['value'])
+
     def test_dated_view_keeps_the_chart_inventory_and_coverage_contract(self):
         data = FIXTURE.projected()
         view = query(data, local_days(('2024-02-29', 9)))
