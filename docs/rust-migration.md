@@ -1,5 +1,7 @@
 # Rust migration coverage
 
+Historical coverage of the retired Rust build. See [ADR 0005](ADRs/0005-retirement.md) for the Blood successor and the recovery boundary.
+
 Baseline: A La Carchy `11dfccb7aa33ae94634286d4edba821288557e99`; original compatibility source: Omarchy `quattro` `31e1a0c32cf1e542606b4596efaf633f9b036060`. The [current-pin reconciliation](quattro-current-audit.md) maps the legacy selectors to specific native interfaces, deferred features and release gates. Compatibility means reviewed interfaces at each captured pin, not an assertion about a running desktop. The literal `dev` ref was at `1801adc1983b06f6ab218f8060e430cb3477d8d0` and is not the active branch used by edge/dev installs.
 
 ## Present Rust surface

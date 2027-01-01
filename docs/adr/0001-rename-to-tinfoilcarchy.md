@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted on 2026-12-01 by TyphooN. The rename has not been performed. Fork status remains undecided.
+Superseded 2027-01-01 by [ADR 0005](../ADRs/0005-retirement.md). The proposed rename was not performed. Original decision accepted 2026-12-01.
 
 ## Context
 

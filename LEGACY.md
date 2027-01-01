@@ -1,6 +1,8 @@
 # Recovering settings from an older A La Carchy install
 
-The Bash configurator is retired. The [Rust utility](README.md) is the supported entry point for privacy review and optional package removal. It never runs the old configurator or migrates desktop settings on startup. [Migration coverage](docs/rust-migration.md) lists the supported actions, native alternatives and unported features.
+**Recovery reference only.** Both the Bash configurator and [Rust utility](README.md) are retired. The commands here describe the original owners of older changes. See [the retirement decision](docs/ADRs/0005-retirement.md) and [historical migration coverage](docs/rust-migration.md).
+
+The Blood successor checks **GNOME/GTK recents records only**. Start with `bloody-omarchy recovery`, then `bloody-omarchy recents plan restore` for a supported v1 record. Keep the matching original version for Nautilus, LocalSearch and other older changes. Do not run both tools at once or delete or fabricate a record to resolve a conflict.
 
 ## Before changing anything
 

@@ -1,6 +1,10 @@
-# A La Carchy
+# A La Carchy (retired)
 
-Local privacy review and conservative debloating for Omarchy. Stage changes in a terminal checklist, review their effects together, and apply only after confirmation. The tool does not promise anonymity or total privacy.
+**This fork retired on January 1, 2027.** [Upstream A La Carchy](https://github.com/DanielCoffey1/a-la-carchy) had retired long before then. We continued maintaining this fork independently.
+
+New privacy and change-review work continues in [Bloody Omarchy](https://github.com/TyphooN-/bloody-omarchy), a separate CLI written in Blood. Keep this checkout for existing installations and recovery. Don't use it for a new installation.
+
+Keep your original checkout and unresolved records. Read the [retirement decision](docs/ADRs/0005-retirement.md) and [recovery guide](LEGACY.md) before changing anything. The commands below describe the retired Rust and Qt tools, not the successor.
 
 **Compatibility references:** The [terminal feature audit](docs/quattro-current-audit.md) covers Omarchy `quattro` at [`ac7ea1ea12fe`](https://github.com/omacom/omarchy/commit/ac7ea1ea12feaaa77a281d6e1aa79fe29b60b258). The [read-only review catalog](docs/ADRs/0004-change-detection.md) uses `3bb404595` for package and launcher comparisons. Neither identifies your installed revision. Updating the catalog does not expand the list of allowed package changes.
 
@@ -117,6 +121,6 @@ The detailed scan separates four running kernel values from their fixed legacy A
 - [Omarchy privacy and security source review](docs/omarchy-privacy-audit.md)
 - [Recover settings from an older install](LEGACY.md). Keep unresolved journals and the original checkout. The standalone recovery controllers still own legacy indexing and hardening writes. The Rust binary never runs them.
 - [Agents clone](extras/agents-clone/README.md) and [Supersonic widget](extras/supersonic/README.md) remain separate integrations, not checklist actions.
-- [Architecture decisions](docs/ADRs/README.md): native review, upstream ownership, change detection and the [pending rename](docs/adr/0001-rename-to-tinfoilcarchy.md). The current name stays in use until the rewrite is accepted.
+- [Architecture decisions](docs/ADRs/README.md): the proposed rename and Rust/Qt roadmap were superseded by [retirement](docs/ADRs/0005-retirement.md).
 
 The Rust configurator remains public domain. The optional Qt window, including its Omarchy starter files, is [MIT-licensed](native/LICENSE).

@@ -1,5 +1,7 @@
 # A La Carchy Review
 
+**Retired.** This page documents the historical Qt window. The separate `bloody-omarchy` CLI does not require it. See [retirement and recovery](../docs/ADRs/0005-retirement.md).
+
 ![The Changes filter shows the clipboard setting, Folio recording, Omacut and an edited launcher in a synthetic desktop](../screenshots/review.png)
 
 Review what changed on an Omarchy desktop without applying anything. The window starts a local scan on launch. After changing a setting or updating the desktop, press **R**, then **C**. Select a row to see the previous value, what the check actually measured and where to investigate. The opening snapshot stays in memory until you quit. Rescanning never accepts a change for you.

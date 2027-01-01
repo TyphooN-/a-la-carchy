@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted 2026-12-29. [ADR 0001](../adr/0001-rename-to-tinfoilcarchy.md) still governs naming and cutover. No repository move, fork detachment or replacement of the existing command follows from this decision.
+Superseded 2027-01-01 by [ADR 0005](0005-retirement.md). The original decision was accepted 2026-12-29 and describes this repository's Rust and Qt implementation.
 
 ## Context
 
