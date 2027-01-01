@@ -45,7 +45,7 @@ const panel = (opts=settings) => {
   c.root = c.usage = c
   const main = read('Main')
   const funcs = 'numberValue providerEnabled displayProvider providerHasData providerHasSubscription balanceValue spendValue syncConfigured syncedStatsFor localTranscript dailyStats dateString recentDateStrings tokenCount datedTokens tokenSummary emptyTokenBucket modelWordCase friendlyModelName accountLines localSnapshot providerSnapshot snapshotCounters cloneValue aggregateSnapshots safeDeviceId combineNumber combineModelTokens setting updateCommand'
-  const optional = 'presentationOnly displayTier hermesId hermesDigest validateHermesInventory hermesEntry hermesRecordAdmitted hermesCleanRecord hermesQuotaFresh accountHeading subscriptionCards mirrorsQuota'
+  const optional = 'presentationOnly displayTier hermesId hermesDigest validateHermesInventory hermesEntry hermesRecordAdmitted hermesCleanRecord hermesQuotaFresh accountHeading subscriptionCards mirrorsQuota codexTier codexSeat'
   const names = funcs.split(' ').concat(['orderedProviders','lineId'],optional.split(' ').filter(k => main.includes(`function ${k}(`)))
   const source = read('Panel')
   const helpers = 'planLabel removable launches supportsSignIn defaultIdFor limitWindows limitWindow windowTitle windowSpanMs windowIsLong'.split(' ')
@@ -71,6 +71,46 @@ const counts = (id, n) => ({id, ready:true, schemaVersion:1, hasLocalStats:true,
 const reserved = [a,b,'codex-hermes-legacy','hermes-credential-grok','hermes-token-accounting','local-router','local-transcripts','hermes-codex']
 const bogus = reserved.map(id => ({...slot(id,'team'), ...counts(id, 999)}))
 const native = [counts('codex', 17), counts('local', 11), counts('hermes', 5)]
+test('standalone Codex uses its own verified label, never an ordinal, window or email', () => {
+  const c = panel()
+  const cli = {...native[0],tierLabel:'Business',principalId:a.slice(13),limits:[session,week],limitsFetchedAt:now}
+  const before = JSON.stringify(cli)
+  assert.equal(label(cli,c),'Business Standard')
+  assert.equal(label({...cli,principalId:b.slice(13)},c),'Business Premium')
+  assert.equal(label({...cli,principalId:b.slice(13),tierLabel:'Pro 200'},c),'Pro 200')
+  for (const principalId of [null,undefined,'a'.repeat(63),'c'.repeat(64),[a.slice(13)]])
+    assert.equal(label({...cli,principalId,accountName:a},c),'Business')
+  for (const labels of [{}, {[a]:['Business Premium']}, Object.create({[a]:'Business Premium'}), {[a]:'<b>Plus</b>'}])
+    assert.equal(label(cli,panel({hermesPlanLabels:labels})),'Business')
+  assert.equal(label({...cli,id:'claude'},c),'Business')
+  assert.equal(JSON.stringify(cli),before)
+  c.agents = [{record:cli}]
+  const wire = JSON.stringify(c.localSnapshot())
+  assert.ok(!wire.includes(cli.principalId) && !wire.includes('Business') && !wire.includes('principalId'))
+  assert.equal(JSON.parse(wire).providers.codex.todayTotalTokens,17)
+})
+test('Codex account lines keep independent plans and controls after reordering', () => {
+  const c=panel(), accounts=[a,b].map((id,i)=>({id:'row'+i,plan:'Business',principalId:id.slice(13),limits:[week]}))
+  const cli={...native[0], tierLabel:'Business',principalId:a.slice(13),accounts}
+  const lines=()=>c.accountLines([c.displayProvider(cli)])
+  assert.deepEqual(Array.from(lines(),c.planLabel),['Business Standard','Business Premium'])
+  accounts.reverse()
+  assert.deepEqual(Array.from(lines(),c.planLabel),['Business Premium','Business Standard'])
+  assert.equal(lines()[0].account,accounts[0])
+  assert.equal(lines()[0].limits,accounts[0].limits)
+  delete accounts[0].principalId
+  assert.equal(c.planLabel(lines()[0]),'Business')
+  assert.equal(c.tokenSummary([c.displayProvider(cli)]).today,17)
+})
+test('explicit Codex plan names do not depend on a configured Hermes seat', () => {
+  for (const [tierLabel, expected] of [['business_standard','Business Standard'],['business_premium','Business Premium'],
+    ['self_serve_business_prolite','Business Premium'],['team','Business'],['prolite','Pro 100'],['promax','Pro 500'],
+    ['plus','Plus'],['edu_plus','Edu Plus'],['Enterprise (Automation)','Enterprise (Automation)'],['Free','Free'],['Go','Go']])
+    assert.equal(label({id:'codex',tierLabel}),expected)
+  assert.equal(label(slot(a,'plus')),'Plus')
+  assert.equal(label({id:'codex',tierLabel:'self_serve_business_usage_based',principalId:a.slice(13)}),'Business Standard')
+  assert.equal(label({id:'codex',tierLabel:'self_serve_business_usage_based'}),'Business')
+})
 function check(c, providers) {
   const {today,week,recorded} = c.tokenSummary(providers)
   assert.deepEqual([today,week,recorded],[33,33,66])
@@ -176,15 +216,15 @@ test('weekly-only Premium is read-only and never shows an assumed five-hour quot
 })
 test('saved order, distinct accounts and native counters survive hiding redundant quota cards',() => {
   const c=panel(), p=c.displayProvider(slot(b,'Hermes')),s=c.displayProvider(slot(a,'team'))
-  const cli=c.displayProvider({...native[0],limits:[session, week],tierLabel:'Business',limitsFetchedAt:now})
+  const cli=c.displayProvider({...native[0],principalId:a.slice(13),limits:[session, week],tierLabel:'Business',limitsFetchedAt:now})
   const list=[p,s,cli]
   const shown=() => Array.from(c.orderedProviders(c.subscriptionCards(list)),x=>x.providerId)
   assert.deepEqual(shown(),[a,b]);c.providerOrder=[b,a];assert.deepEqual(shown(),[b,a])
   assert.equal(c.tokenSummary(list).today,17)
-  cli.accounts=[{},{}]; assert.deepEqual(shown(),[b,a,'codex']);cli.accounts=[]
-  cli.limits=[session,limit('7-day window',.43,86430000)]; assert.deepEqual(shown(),[b,a,'codex'])
-  cli.limits=[week]; assert.deepEqual(shown(),[b,a,'codex'])
-  cli.limits=[session,week];s.limitsStale=true;assert.deepEqual(shown(),[b,a,'codex'])
+  cli.limits=[session,limit('7-day window',.43,86430000)]; assert.deepEqual(shown(),[b,a])
+  cli.limits=[week]; assert.deepEqual(shown(),[b,a])
+  cli.limits=[session,week];s.limitsStale=true;assert.deepEqual(shown(),[b,'codex'])
+  s.limitsStale=false;delete cli.principalId;assert.deepEqual(shown(),[b,a,'codex'])
 })
 test('router has a separate heading and optional samples never become fake values', () => {
   const view = read('Panel')

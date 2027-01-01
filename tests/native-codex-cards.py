@@ -49,72 +49,57 @@ const separate = (cli, slot) => {
   const list = [second,cli,slot]
   assert.deepEqual(ids(list), list.map(p => p.providerId))
 }
-test('first use between polls does not create a third card in either polling order', () => {
-  const rows = [second,native,first], copy = structuredClone(rows)
-  assert.deepEqual(subscriptionCards(rows),[second,first])
-  assert.deepEqual(subscriptionCards(rows.slice().reverse()),[first,second])
-  const early = {...native,limitsFetchedAt:at(-300),limits:[week,first.limits[0]]}
-  const late = {...first,limitsFetchedAt:at(-55),limits:[limit('5-hour window',.08,17940),{...week,percent:.66}]}
-  assert.deepEqual(subscriptionCards([late,early,second]),[late,second])
-  assert.deepEqual(rows, copy)
+test('a matching clock, percentages and plan do not identify a principal', () => {
+  separate(native,first)
+  const active = {...first,limits:[limit('5-hour window',.08,17940),{...week,percent:.66}]}
+  for (const principalId of [undefined, '', 'a'.repeat(63), 'c'.repeat(64), [first.providerId.slice(13)]])
+    separate({...native,principalId,accountName:first.providerId},active)
+  const unused = {...native,limitsFetchedAt:at(-3),limits:[limit('5h window',0,17997),limit('Weekly (7-day)',0,604797)]}
+  separate(unused,active)
+  separate({...native,limits:[limit('5h window',0,17945),week]},first)
 })
-test('two unused sliding sessions still show only the two verified seats', () => {
-  const cli = {...native,limits:[limit('5h window',0,17945),week]}
-  assert.deepEqual(subscriptionCards([cli,first,second]), [first,second])
-})
-test('a blank native Business display with two full windows is a summary, not a third plan', () => {
-  const cli = {...native,limitsFetchedAt:at(-3),limits:[limit('5h window',0,17997),limit('Weekly (7-day)',0,604797)]}
-  const active = {...first,limits:[limit('5-hour window',1,3600),{...week,percent:.82}]}
-  assert.deepEqual(subscriptionCards([active,second,cli]),[active,second])
-  assert.deepEqual(subscriptionCards([cli]),[cli])
-  for (const changes of [{tierLabel:'Pro'}, {accounts:[{id:'work'}]}, {usageStatusText:'Unavailable'},
-      {limitsStale:true}, {limitsFetchedAt:at(-4000)}, {authHelpText:'Sign in'}, {balance:{}},
-      {limits:[cli.limits[0],limit('Weekly (7-day)',.01,604797)]},
-      {limits:[cli.limits[0],limit('Weekly (7-day)',0,523800)]}]) separate({...cli,...changes},active)
-  const unavailable = {...active,limitsStale:true}
-  assert.deepEqual(subscriptionCards([unavailable,cli]),[unavailable,cli])
-})
-test('disagreement in weekly consumption must not be mistaken for polling latency', () => {
-  separate(native,{...first,limits:[first.limits[0],{...week,percent:.02}]})
-  separate({...native,limitsFetchedAt:at(-4000),limits:[week,first.limits[0]]},first)
-})
-test('an ordinary matching pair survives asynchronous percentage updates', () => {
-  const active = {...first,limits:[limit('5-hour window',.12,17940), week]}
-  assert.deepEqual(subscriptionCards([native,active,second]), [active,second])
-})
-test('matching resets cannot override a different plan or an unverified provider', () => {
-  const active = {...first,limits:[limit('5-hour window',.12,17940), week]}
-  for (const slot of [active, first]) {
-    separate({...native,tierLabel:'Pro'},slot)
-    separate({...native,tierLabel:'Business Premium'},slot)
-    separate(native,{...slot,providerId:'not-a-hermes-seat'})
-    separate(native,{...slot,readOnly:1})
+const cli = {...native, principalId:first.providerId.slice(13), tierLabel:'Business Standard'}
+test('an exact principal collapses one read-only mirror even across polls, reorders and clock drift', () => {
+  const changed = {...first,limits:[limit('5-hour window',.95,7000),limit('7-day window',.92,32000)]}
+  for (const seat of [first,changed]) {
+    const rows = [second,cli,seat], copy = structuredClone(rows)
+    assert.deepEqual(subscriptionCards(rows),[second,seat])
+    assert.deepEqual(subscriptionCards(rows.slice().reverse()),[seat,second])
+    assert.deepEqual(rows,copy)
   }
-  assert.deepEqual(subscriptionCards([{...native,tierLabel:'team'},active]),[active])
-  assert.deepEqual(subscriptionCards([{...native,tierLabel:'Pro'},{...active,tierLabel:'pro'}]),
-    [{...active,tierLabel:'pro'}])
+  const premium = {...native,principalId:second.providerId.slice(13),tierLabel:'Business Premium',limits:[week]}
+  assert.deepEqual(subscriptionCards([premium,first,second]),[first,second])
 })
-test('same weekly clock alone, equal labels or similar percentages cannot hide a different account', () => {
-  separate(native,{...first,limits:[limit('5-hour window',.08,17700),week]})
-  separate(native,{...first,limits:[limit('5-hour window',0,15700),week]})
-  separate({...native,limits:[week,limit('5h window',.08,17200)]},first)
-  separate({...native,limits:[week,limit('5h window',.08,18060)]},first)
-  separate(native,{...first,limits:[first.limits[0],limit('7-day window',.65,523815)]})
-  separate(native,{...first,limits:[first.limits[0],{...week,percent:.75}]})
-  separate({...native,limits:[week]},first)
-  separate(native,{...first,limits:[week]})
-  assert.deepEqual(subscriptionCards([native,second]),[native,second])
-})
-test('incomplete, stale, ambiguous or independently actionable data stays visible', () => {
-  for (const changes of [{limitsStale:true},{limitsFetchedAt:at(-3600)},{limitsFetchedAt:0},
-      {limits:[week,week]},{limits:[{...week,resetsAt:''},native.limits[1]]},
-      {accounts:[{id:'other'}]},{resetCredits:{available:1}},{balance:{}},{spend:{}},
-      {usageStatusText:'Unavailable'},{authHelpText:'Sign in'}]) separate({...native,...changes},first)
-  for (const changes of [{limitsStale:true},{limitsFetchedAt:at(-3600)}, {readOnly:false},
-      {credentialProvider:'gemini'}, {limits:[{...first.limits[0],percent:null},week]}])
-    separate(native,{...first,...changes})
-  const both = [first,native,{...first,providerId:second.providerId}]
+test('a missing, disabled, ambiguous or wrong-provider identity is not a duplicate', () => {
+  assert.deepEqual(subscriptionCards([cli,second]),[cli,second])
+  for (const change of [{readOnly:false},{readOnly:1},{credentialProvider:'gemini'},{providerId:'not-a-hermes-seat'}])
+    separate(cli,{...first,...change})
+  const both=[first,cli,{...first}]
   assert.deepEqual(subscriptionCards(both),both)
+  const conflicting=[first,cli,{...cli}]
+  assert.deepEqual(subscriptionCards(conflicting),conflicting)
+})
+test('keep native balances, actions, richer windows and specific plan evidence on their owner', () => {
+  for (const change of [{balance:{}},{spend:{}},{resetCredits:{available:1}},{authHelpText:'Sign in'},
+      {usageStatusText:'Unavailable'},{tierLabel:'Pro 500'},{limits:[...cli.limits,{label:'Spend limit',percent:.2}]}]) {
+    const owner={...cli,...change}
+    assert.deepEqual(subscriptionCards([second,owner,first]),[second,owner])
+  }
+  for (const change of [{limitsStale:true},{limitsFetchedAt:at(-4000)},{limits:[]}])
+    assert.deepEqual(subscriptionCards([second,cli,{...first,...change}]),[second,cli])
+})
+test('a native spending cap or named model window is not redundant even at equal window counts', () => {
+  for (const special of [{label:'Spend limit',percent:.2},{...week,title:'Model Weekly'},limit('24h window',.2,900)]) {
+    const owner = {...cli,limits:[week,special]}
+    assert.deepEqual(subscriptionCards([owner,first]),[owner])
+  }
+})
+test('split native accounts keep every action, omit only a proven mirror, never copy the active ID', () => {
+  const accounts=[{id:'left',principalId:cli.principalId,plan:cli.tierLabel},{id:'right',plan:'Business'}]
+  const multi={...cli,accounts}
+  assert.deepEqual(subscriptionCards([multi,first,second]),[multi,second])
+  delete accounts[0].principalId
+  assert.deepEqual(subscriptionCards([multi,first,second]),[multi,first,second])
 })
 test('the provider total remains visible once, never as usage for a particular seat', () => {
   const usage = {subscribedProviders:[native,first,second]}

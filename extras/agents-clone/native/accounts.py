@@ -42,71 +42,73 @@ CARDS = '''  property double quotaNowMs: Date.now()
 
 '''
 
-CODEX_CARDS = '''  // Compare two fresh displays, never account identities. Keep native actions,
-  // balances and counters out of the read-only inventory.
-  function mirrorsQuota(cli, p) {
-    if (p.readOnly !== true || p.credentialProvider !== "openai-codex"
-        || !/^codex-hermes-[a-f0-9]{64}$/.test(p.providerId) || !hermesQuotaFresh(p)
-        || cli.readOnly || cli.accounts.length || cli.limits.length !== 2 || p.limits.length !== 2
-        || cli.limitsStale || cli.usageStatusText || cli.authHelpText || cli.balance || cli.spend || cli.resetCredits) return false
+CODEX_CARDS = '''  // Only the local collector publishes the workspace + subject digest.
+  // A plan, email, position or quota clock is never an identity.
+  function codexSeat(principal) {
+    if (typeof principal !== "string" || !/^[a-f0-9]{64}$/.test(principal)) return ""
+    var id = "codex-hermes-" + principal
+    var entry = hermesEntry(id)
+    return entry && entry.provider === "openai-codex" && entry.principalId === principal ? id : ""
+  }
 
-    // The CLI calls Team plans Business. A generic label can match a
-    // configured subtype, but two different explicit plans never match.
-    var plan = String(cli.tierLabel || "").toLowerCase()
-    var seat = String(p.tierLabel || "").toLowerCase()
-    if (/^(team|business)$/.test(plan)) {
-      if (!/^(team|business( standard| premium)?)$/.test(seat)) return false
-    } else if (!plan || plan !== seat) return false
-
-    var skew = 15000  // independent request latency and whole-second clocks
-    var interval = Number(setting("refreshIntervalSec", 900))
-    if (!isFinite(interval) || interval < 30 || interval > 3600) interval = 900
-    function sample(row) {
-      var result = { fetched: row.limitsFetchedAt }
-      if (!Number.isFinite(result.fetched) || result.fetched <= 0 || result.fetched > quotaNowMs + skew
-          || quotaNowMs - result.fetched > Math.max(60, interval) * 2000) return null
-      for (var i = 0; i < 2; i++) {
-        var item = row.limits[i]
-        if (!item || !Number.isFinite(item.percent) || item.percent < 0 || item.percent > 1) return null
-        var reset = Date.parse(item.resetsAt)
-        if (!Number.isFinite(reset) || reset <= quotaNowMs) return null
-        var key = String(item.label || "").toLowerCase()
-        if (/^(5h|5-hour) window$/.test(key)) {
-          result.start = reset - 5 * 3600000
-          result.unused = item.percent === 0
-        } else if (/^(weekly \\(7-day\\)|7-day window)$/.test(key)) {
-          result.week = reset
-          result.used = item.percent
-        }
-      }
-      return result.week && Number.isFinite(result.start) ? result : null
+  function codexTier(plan, principal, hermes) {
+    var raw = typeof plan === "string" ? plan : ""
+    var key = raw.toLowerCase().replace(/ /g, "_")
+    // Saved annotations refine generic Business only. An explicit plan from
+    // the subscription wins, including when a member has changed tiers.
+    if (key === "team" || key === "business" || key === "self_serve_business_usage_based" || (hermes && key === "hermes")) {
+      var id = codexSeat(principal)
+      var labels = setting("hermesPlanLabels", ({}))
+      var label = id && labels && typeof labels === "object" && !Array.isArray(labels)
+        && Object.prototype.hasOwnProperty.call(labels, id) ? labels[id] : ""
+      if (label === "Business Standard" || label === "Business Premium") return label
+      return hermes ? raw : "Business"
     }
-    var a = sample(cli), b = sample(p)
-    if (!a || !b) return false
-    // The generic Business summary can also advertise two empty windows
-    // starting at the poll itself. Neither is an independent running clock.
-    // Keep its usage and launch targets in the footer, never on a seat.
-    if (a.unused && a.used === 0 && Math.abs(a.start - a.fetched) <= skew
-        && Math.abs(a.week - 7 * 86400000 - a.fetched) <= skew)
-      return /^(team|business)$/i.test(cli.tierLabel) && /^Business (Standard|Premium)$/.test(p.tierLabel)
-    if (Math.abs(a.week - b.week) > 1000) return false
-    if (Math.abs(a.start - b.start) <= 1000) return true
+    // Registered account plans can be raw wire names; RPC labels already
+    // carry their display names. Do not turn generic Pro into a price tier.
+    var plans = {business_standard:"Business Standard", business_premium:"Business Premium",
+      self_serve_business_prolite:"Business Premium",
+      free:"Free", go:"Go", plus:"Plus", pro:"Pro", prolite:"Pro 100", promax:"Pro 500",
+      edu:"Edu", edu_plus:"Edu Plus", edu_pro:"Edu Pro", enterprise:"Enterprise",
+      enterprise_cbp_automation:"Enterprise (Automation)", enterprise_cbp_usage_based:"Enterprise", ent26:"Enterprise"}
+    return Object.prototype.hasOwnProperty.call(plans, key) ? plans[key] : raw
+  }
 
-    // Until first use, Codex reports a full five hours from each poll. A
-    // later poll can see the first request instead. Never widen the weekly
-    // match or treat two different active sessions as a single window.
-    var older = a.fetched < b.fetched ? a : b
-    var newer = older === a ? b : a
-    if (!older.unused || Math.abs(older.start - older.fetched) > skew || older.used <= 0
-        || newer.used < older.used || Math.round(newer.used * 100) - Math.round(older.used * 100) > 1) return false
-    if (newer.unused) return newer.used === older.used && Math.abs(newer.start - newer.fetched) <= skew
-    return newer.start >= older.fetched - skew && newer.start <= newer.fetched + skew
+  function mirrorsQuota(cli, p) {
+    return p.readOnly === true && p.credentialProvider === "openai-codex"
+      && typeof cli.principalId === "string" && /^[a-f0-9]{64}$/.test(cli.principalId)
+      && p.providerId === "codex-hermes-" + cli.principalId
   }
 
   function subscriptionCards(list) {
-    return list.filter(function(p) {
-      return p.providerId !== "codex" || list.filter(function(other) { return mirrorsQuota(p, other) }).length !== 1
-    })
+    // Filter only the display copy. Keep the native subscription owner in
+    // subscribedProviders for history, launch targets and synchronization.
+    var owners = list.filter(function(p) { return p.providerId === "codex" && !p.readOnly })
+    if (owners.length !== 1) return list
+    var cli = owners[0], accounts = cli.accounts || []
+    var identities = accounts.length ? accounts : [cli]
+    var hidden = []
+    for (var i = 0; i < identities.length; i++) {
+      var candidate = identities[i]
+      if (!candidate) continue
+      var matches = list.filter(function(p) { return mirrorsQuota(candidate, p) })
+      if (matches.length !== 1) continue
+      var seat = matches[0]
+      if (identities.filter(function(a) { return a && mirrorsQuota(a, seat) }).length !== 1) continue
+      // Keep native account actions, additional windows, credits and errors.
+      // A plain mirror uses the numbered card and the native summary footer.
+      var nativeNeeded = accounts.length || cli.balance || cli.spend || cli.resetCredits
+        || cli.usageStatusText || cli.authHelpText || !hermesQuotaFresh(seat)
+        || (cli.tierLabel && cli.tierLabel !== seat.tierLabel)
+        || (cli.limits || []).length > seat.limits.length
+        || (cli.limits || []).some(function(w) {
+          if (!w || w.title) return true
+          var label = w.label === "5h window" ? "5-hour window" : w.label === "Weekly (7-day)" ? "7-day window" : w.label
+          return !seat.limits.some(function(other) { return other && other.label === label })
+        })
+      hidden.push(nativeNeeded ? seat : cli)
+    }
+    return list.filter(function(p) { return hidden.indexOf(p) < 0 })
   }
 
 '''
@@ -131,6 +133,14 @@ CODEX_TOTAL = '''  // A provider-wide footer, not a charge to whichever seat is 
   }
 
 '''
+
+
+def codex_lines(text, change):
+    # The active provider's identity must not bleed into its other logins.
+    text = change(text, '      tierLabel: displayTier(record),', '''      principalId: record.id === "codex" && codexSeat(record.principalId) ? record.principalId : "",
+      tierLabel: record.id === "codex" ? codexTier(record.tierLabel, record.principalId, false) : displayTier(record),''')
+    return change(text, '          tierLabel: String(a.plan || ""),', '''          principalId: p.providerId === "codex" && codexSeat(a.principalId) ? a.principalId : "",
+          tierLabel: p.providerId === "codex" ? codexTier(a.plan, a.principalId, false) : String(a.plan || ""),''')
 
 
 def panel(text, change):
@@ -270,6 +280,7 @@ def stage_cards(source, target):
             or 'codexSummaryOwner' in view or 'function providerTokens(provider)' not in view):
         raise ValueError(managed.UNSUPPORTED)
     main = managed.replace_once(main, old, CODEX_CARDS)
+    main = codex_lines(main, managed.replace_once)
     view = codex_panel(view, managed.replace_once, '\n    Text {\n      objectName: "providerTokenCounts"')
     target.mkdir(mode=0o700)
     for name, data in [('Main.qml', main), ('Panel.qml', view)]:

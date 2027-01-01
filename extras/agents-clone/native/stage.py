@@ -41,6 +41,57 @@ def native_hermes(source):
                         'var hermesSessionKey = "id-routes-v2-measured-1:" + observedSeries')
 
 
+def codex_overlay(module, scratch):
+    # Reuse the file-store identity read already performed by the limits
+    # cache. Never change the cache key, login selection, or the RPC itself.
+    original = module / 'usage/agent_codex.go'
+    text = replace_once(original.read_text(), 'func codexSignedInIdentity(home string, primary bool) string {', '''func codexSignedInIdentity(home string, primary bool) string {
+	return codexLoginIdentity(home, primary, nil)
+}
+
+func codexLoginIdentity(home string, primary bool, principal *string) string {''')
+    text = replace_once(text, '\tclaims := Obj(JWTClaims(tokens["id_token"])["https://api.openai.com/auth"])',
+                        '\tjwt := JWTClaims(tokens["id_token"])\n\tclaims := Obj(jwt["https://api.openai.com/auth"])')
+    marker = '\t\treturn workspace + "\\n" + user'
+    text = replace_once(text, marker, '''		if principal != nil {
+			*principal = codexDisplayPrincipal(tokens["account_id"], claims["chatgpt_account_id"], jwt["sub"])
+		}
+''' + marker)
+    text = replace_once(text, 'func codexLimitsCache(home string, primary bool)',
+                        'func codexLimitsCache(home string, primary bool, principal *string)')
+    text = replace_once(text, 'id := codexSignedInIdentity(home, primary)', 'id := codexLoginIdentity(home, primary, principal)')
+    text = replace_once(text, 'cache := codexLimitsCache(home, primary)',
+                        'var beforePrincipal, afterPrincipal string\n\tcache := codexLimitsCache(home, primary, &beforePrincipal)')
+    text = replace_once(text, '\t\treturn res\n\t}\n\trpc := fetchCodexRPC(home, primary)', '''		if beforePrincipal != "" {
+			res["principalId"] = beforePrincipal
+		}
+		return res
+	}
+	rpc := fetchCodexRPC(home, primary)''')
+    text = replace_once(text, 'after = codexLimitsCache(home, primary)', 'after = codexLimitsCache(home, primary, &afterPrincipal)')
+    marker = 'sameLogin := cache != nil && after != nil && after.Path == cache.Path'
+    text = replace_once(text, marker, marker + '''
+	if sameLogin && beforePrincipal != "" && beforePrincipal == afterPrincipal {
+		rpc["principalId"] = beforePrincipal
+	}''')
+    marker = 'extra := map[string]any{"resetCredits": rpc["resetCredits"]}'
+    text = replace_once(text, marker, marker + '''
+		if rpc["principalId"] != nil {
+			extra["principalId"] = rpc["principalId"]
+		}''')
+    marker = 'accountName = Str(current["email"])'
+    text = replace_once(text, marker, '''if current["principalId"] != nil {
+			rpc["principalId"] = current["principalId"]
+		}
+		''' + marker)
+    replacement = scratch / original.name
+    replacement.write_text(text)
+    helper = module / 'usage/codex_display.go'
+    if helper.exists():
+        raise ValueError('native codex_display.go already exists')
+    return {str(original): str(replacement), str(helper): str(HERE / helper.name)}
+
+
 def build_core(root, out, series, check=False):
     if not re.fullmatch('[0-9a-f]{64}', series):
         raise ValueError('supply the expected cloud series from the selected feed')
@@ -54,7 +105,8 @@ def build_core(root, out, series, check=False):
         replacement = Path(scratch) / original.name
         replacement.write_text(native_hermes(original.read_text()))
         overlay = Path(scratch) / 'overlay.json'
-        overlay.write_text(json.dumps({'Replace': {str(original): str(replacement), str(extra): str(HERE / 'observed.go')}}))
+        overlay.write_text(json.dumps({'Replace': {str(original): str(replacement), str(extra): str(HERE / 'observed.go'),
+                                                   **codex_overlay(module, Path(scratch))}}))
         flags = ['-overlay', str(overlay), '-trimpath', '-buildvcs=false']
         if check:
             subprocess.run(['go', 'test', *flags, '-count=1', './...'], cwd=module, env=env, check=True)
@@ -73,12 +125,8 @@ PRESENTATION = '''  // Subscription slots, legacy roll-ups and live router obser
 
   function displayTier(record) {
     if (hermesId(record.id) && record.credentialProvider === "gemini") return "Google AI Studio API"
-    if (hermesId(record.id) && record.credentialProvider === "openai-codex") {
-      var labels = setting("hermesPlanLabels", ({}))
-      var label = typeof labels === "object" && !Array.isArray(labels)
-        && Object.prototype.hasOwnProperty.call(labels, record.id) ? labels[record.id] : ""
-      if (label === "Business Standard" || label === "Business Premium") return label
-    }
+    if (hermesId(record.id) && record.credentialProvider === "openai-codex")
+      return codexTier(record.tierLabel, record.principalId, true)
     return String(record.tierLabel || "")
   }
 
@@ -104,6 +152,7 @@ def native_main(text, version):
       iconId: slot ? (record.credentialProvider === "gemini" ? "hermes-gemini" : "codex") : "",
       ready: record.ready === true || synced,''')
     text = replace_once(text, 'tierLabel: String(record.tierLabel || ""),', 'tierLabel: displayTier(record),')
+    text = accounts.codex_lines(text, replace_once)
     text = replace_once(text, '      providerMap[String(record.id)] = providerSnapshot(record)',
                         '      if (!presentationOnly(record.id)) providerMap[String(record.id)] = providerSnapshot(record)')
     text = replace_once(text, '        var stats = snapshotProviders[providerId] || {}',
