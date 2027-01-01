@@ -26,7 +26,7 @@ def install(target, series):
     clock = change(clock, '  property alias calendarTickTimer: calendarTick\n', '')
     clock = change(clock, '  property alias calendarRefreshTimer: calendarRefresh\n', '')
     clock = change(clock, 'if (calendarRequestActive) return', 'if (!active || calendarRequestActive) return')
-    clock = change(clock, '  onCalendarTimezoneChanged: {', '  onCalendarTimezoneChanged: {\n    clearView()')
+    clock = change(clock, '  onCalendarTimezoneChanged: {', '  onCalendarTimezoneChanged: {\n    allToday = null\n    clearView()')
     clock = change(clock, '    calendarClock = payload', '    acceptClock(payload)')
     template = (HERE / 'ObservedCalendar.qml').read_text()
     (target / 'ObservedCalendar.qml').write_text(change(template, '  // CLOCK_HELPER', clock.rstrip()))
@@ -80,7 +80,7 @@ BINDINGS = '''  property string historyMode: "combined"
   }
   ObservedCalendar {
     id: calendar
-    active: root.historyPriming || (root.opened && root.addStage === "")
+    active: (root.showTokensToday && !button.vertical) || root.historyPriming || (root.opened && root.addStage === "")
     Component.onCompleted: Qt.callLater(root.primeHistory)
     onUsageDayChanged: Qt.callLater(root.primeHistory)
     onPrepared: root.finishHistory()
@@ -98,7 +98,7 @@ BINDINGS = '''  property string historyMode: "combined"
     if (!provider || provider.readOnly || provider.account || provider.localModel || provider.providerId === "local") return ""
     // Do not attribute provider-wide counters to an account or a quota slot.
     // Repeater delegates can convert recentDays into a QML list. Read the
-    // same original dated rows as the bar instead of that display copy.
+    // original native dated rows instead of that display copy.
     var owners = usage.enabledProviders.filter(p => p.providerId === provider.providerId && !p.readOnly)
     if (owners.length !== 1) return ""
     var totals = usage.tokenSummary(owners)
@@ -215,7 +215,12 @@ def panel(text):
     text = change(text, '    usage.refreshUsageDay()', '''    usage.refreshUsageDay()
     historyReady = addStage !== "" || calendar.canReuse(Date.now())
     historyPriming = false''')
-    text = change(text, '    panelVisible: panel.visible', '    panelVisible: root.historyPriming || root.opened || panel.visible')
+    # Keep the two read-only file watches together. This does not open the
+    # panel or run its external provider/limits refresh.
+    text = change(text, '    panelVisible: panel.visible', '    panelVisible: calendar.active || root.opened || panel.visible')
+    text = change(text, '''    labelText: root.showTokensToday && !vertical && usage.tokenTotals.today !== null
+      ? usage.formatTokenCount(usage.tokenTotals.today) : ""''', '''    labelText: root.showTokensToday && !vertical && calendar.allToday && calendar.allToday.value !== null
+      ? usage.formatTokenCount(calendar.allToday.value) + (calendar.allToday.partial ? "+" : "") : ""''')
     text = change(text, '    open: root.opened\n', '    open: root.opened && root.historyReady\n')
     # Keep the native title, activity and actions pinned above the scroller.
     start = text.index('          // ---------- Hero:')

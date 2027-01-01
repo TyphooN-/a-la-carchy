@@ -22,6 +22,7 @@ Item {
   property var cloudObservedHistory: ({state: "loading", data: null})
   readonly property var emptyView: History.selectDatedHistory(null, null, null, {}, Date.now())
   property var view: emptyView
+  property var allToday: null
   property var displayClock: null
   readonly property bool staleSample: !!view.staleCloudObservedAt || (view.coverage.cloudKnown
     && !!cloudObservedHistory.data && calendarNowMs - Date.parse(cloudObservedHistory.data.observedAt) > History.cloudHistoryMaxAgeMs)
@@ -45,16 +46,18 @@ Item {
   function acceptClock(payload) {
     calendarClock = payload
     if (!payload) {
+      allToday = null
       clearView()
       prepared()
     }
   }
 
-  // Renew the clock's bounded timezone lease only while the chart is open.
+  // Renew the lease while either the chart or the daily bar is visible.
   // WallClock advances usageDay separately; this never polls a collector.
   Timer {
     id: expiry
     onTriggered: {
+      if (!root.calendarClock || !root.calendarClock.localCalendarAligned) root.allToday = null
       root.calendarClock = null
       root.refreshCalendarClock()
     }
@@ -69,12 +72,14 @@ Item {
   }
   onUsageDayChanged: {
     calendarGeneration++
+    allToday = null
     clearView()
     calendarClock = null
     if (active && !loading) refreshCalendarClock()
   }
   onHistoryPathChanged: {
     revision++
+    allToday = null
     clearView()
     cloudObservedHistory = {state: "loading", data: null}
   }
@@ -84,13 +89,14 @@ Item {
     loading = active
     if (!active) {
       revision++
+      allToday = null
       worker.sendMessage({type: "clear"})
     } else {
       calendarNowMs = Date.now()
       if (!canReuse(calendarNowMs)) clearView()
     }
   }
-  onDaysChanged: if (active && mode !== "cloud") requestView()
+  onDaysChanged: if (active) requestView()
   onMetricChanged: requestView()
   onGrainChanged: requestView()
   onModeChanged: requestView()
@@ -100,7 +106,10 @@ Item {
     loading = true
     // Never keep a lost cloud contribution, but don't blink a router-only
     // chart just because the cloud file is still missing.
-    if (mode !== "local" && !content && cloudObservedHistory.data) clearView()
+    if (!content && cloudObservedHistory.data) {
+      allToday = null
+      if (mode !== "local") clearView()
+    }
     worker.sendMessage({type: "load", revision: revision, text: content})
   }
   function requestView() {
@@ -113,7 +122,7 @@ Item {
     if (!active || !calendarClock || loading || cloudObservedHistory.state === "loading") return
     worker.sendMessage({type: "view", revision: revision, selection: selection,
                         metric: metric, grain: grain, mode: mode, clock: calendarClock,
-                        local: mode !== "cloud" && days ? JSON.parse(days) : null})
+                        local: days ? JSON.parse(days) : null})
   }
   WorkerScript {
     id: worker
@@ -124,11 +133,14 @@ Item {
         root.loading = false
         root.calendarNowMs = Date.now()
         root.cloudObservedHistory = message.report
+        if (!message.report.data && root.allToday && root.allToday.cloud.knownSources) root.allToday = null
         if (!message.report.data && root.view.coverage.cloudKnown) root.clearView()
         if (!root.calendarClock) root.refreshCalendarClock()
         root.requestView()
-      } else if (message.selection === root.selection && root.calendarClock
+      } else if (message.type === "view" && message.selection === root.selection && root.calendarClock
                  && Date.now() < Date.parse(root.calendarClock.expiresAt)) {
+        root.allToday = message.today && message.today.key === root.calendarClock.keys.day
+          && (!root.calendarClock.localCalendarAligned || message.today.key === root.usageDay) ? message.today : null
         root.displayClock = message.view.selectionError ? null : root.calendarClock
         root.view = message.view
         root.prepared()

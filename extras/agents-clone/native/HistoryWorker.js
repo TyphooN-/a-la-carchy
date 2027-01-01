@@ -14,10 +14,16 @@ WorkerScript.onMessage = function (request) {
                     data:data ? {timezone:data.timezone, observedAt:data.observedAt} : null}});
         return;
     }
+    var now = Date.now();
     var view = selectDatedHistory(cachedReport, request.local, request.clock,
-        {metric:request.metric, grain:request.grain, mode:request.mode}, Date.now());
+        {metric:request.metric, grain:request.grain, mode:request.mode}, now);
+    // The bar is always All / Total / Day, even when the chart isn't. Reuse
+    // the exact cell where possible; never add native transcript counters.
+    var all = view.mode === 'combined' && view.metric === 'total_tokens' ? view
+        : selectDatedHistory(cachedReport, request.local, request.clock, {}, now);
     // All scopes retain counts of known and missing sources, not their IDs.
     view.sources = [];
     view.selectedSources = [];
-    WorkerScript.sendMessage({type:'view', revision:request.revision, selection:request.selection, view:view});
+    WorkerScript.sendMessage({type:'view', revision:request.revision, selection:request.selection,
+                              view:view, today:all.periods.day});
 };

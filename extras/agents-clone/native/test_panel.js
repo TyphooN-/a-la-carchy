@@ -252,14 +252,19 @@ test('studios preserve current launchers and forward the chosen target to Plugin
   }
 })
 
-test('bar shows only the formatted daily count beside the icon', () => {
+function barLabel(cell, showTokensToday=true, vertical=false) {
   const binding = read('Panel').match(/labelText: ([^\n]+\n\s*\? [^\n]+)/)[1]
   const formatTokenCount = vm.runInNewContext(`(${body(read('Main'),'formatTokenCount')})`, {
     I18n: {formatNumber: (n, digits=0) => n.toFixed(digits)}
   })
-  const label = (today, showTokensToday=true, vertical=false) => vm.runInNewContext(binding, {
-    root: {showTokensToday}, vertical, usage: {tokenTotals: {today}, formatTokenCount}
+  return vm.runInNewContext(binding, {
+    root: {showTokensToday}, vertical, calendar:{allToday:cell}, usage: {tokenTotals: {today:18900000}, formatTokenCount}
   })
+}
+test('bar shows only the formatted daily count beside the icon', () => {
+  const label = (value, enabled, vertical) => barLabel({value,partial:false},enabled,vertical)
+  assert.equal(barLabel({value:32280000,partial:true}),'32.3M+')
+  assert.equal(barLabel(null),'')
   assert.equal(label(127100000),'127.1M')
   for (const [n,expected] of [[999,'999'],[1000,'1.0K'],[999949,'999.9K'],[999950,'1.0M'],
     [1000000,'1.0M'],[999950000,'1.0B'],[1000000000,'1.0B'],[999950000000,'1.0T'],[1250000000000,'1.3T']]) {
@@ -269,6 +274,61 @@ test('bar shows only the formatted daily count beside the icon', () => {
   assert.equal(label(null),'')
   assert.equal(label(127000000,false),'')
   assert.equal(label(127000000,true,true),'')
+})
+
+test('the closed bar keeps both local file watches without opening or refreshing providers', () => {
+  const ui=read('Panel')
+  const active=ui.match(/id: calendar\n    active: (.*)/)[1]
+  const visible=ui.match(/panelVisible: (.*)/)[1]
+  for (const enabled of [true,false]) {
+    const ctx={root:{opened:false,historyPriming:false,showTokensToday:enabled},button:{vertical:false},panel:{visible:false}}
+    ctx.calendar={active:vm.runInNewContext(active,ctx)}
+    assert.equal(ctx.calendar.active,enabled)
+    assert.equal(vm.runInNewContext(visible,ctx),enabled)
+  }
+})
+
+test('worker delivers the same All day to the bar on every tab and discards yesterday', () => {
+  const src=read('ObservedCalendar'), day='2026-12-31', time=Date.parse('2027-01-01T04:59:40Z')
+  const clock={state:'ready',timezone:'America/New_York',localCalendarAligned:true,
+    keys:{day,week:'2026-12-28',month:'2026-12',year:'2026'},observedAt:'2027-01-01T04:59:39Z',expiresAt:'2027-01-01T05:00:00Z'}
+  const local={id:'local',readOnly:true,hasLocalStats:true,recentDays:[{date:day,recorded:true,messageCount:16940000}]}
+  const date=class extends Date {static now(){return time}}
+  let reply
+  const worker={sendMessage:r=>{reply=r}}, context=vm.createContext({WorkerScript:worker,Date:date})
+  vm.runInContext(fs.readFileSync(`${dir}/HistoryWorker.js`,'utf8'),context)
+  // Public aggregate fixture at the already-validated worker selection boundary.
+  const cloud={data:{timezone:clock.timezone,observedAt:clock.observedAt,
+    sources:[0,1].map(()=>({id:'synthetic',provider:'codex',profile:'default',counts:{total_tokens:90000000,input_tokens:1},
+      coverage:{events:{delta:0,measured_zero:0,gap:0}}})),
+    buckets:{day:[{key:day,sources:[{counts:{total_tokens:15340000,input_tokens:1}}]}],week:[],month:[],year:[]}}}
+  context.cachedReport=cloud
+  const q=vm.createContext({calendarClock:clock,usageDay:day,active:true,loading:false,cloudObservedHistory:cloud,
+    revision:5,selection:2,days:JSON.stringify(local),worker:{sendMessage:m=>worker.onMessage(m)},
+    Date:date,allToday:null,prepared(){},emptyView:{},calendarGeneration:1,refreshCalendarClock(){}})
+  q.root=q
+  vm.runInContext(['sendSelection','clearView'].map(n=>body(src,n)).join('\n'),q)
+  const receive=vm.runInContext('('+src.match(/onMessage: (message => \{[\s\S]*?\n    \})/)[1]+')',q)
+  const select=(mode,metric='total_tokens',grain='day')=>{
+    Object.assign(q,{mode,metric,grain});q.sendSelection();receive(reply);return q.view.periods.day
+  }
+  const all=select('combined')
+  assert.deepEqual([all.value,all.partial],[32280000,true])
+  assert.equal(barLabel(q.allToday),'32.3M+')
+  assert.equal(select('cloud').value,15340000)
+  assert.equal(select('local').value,16940000)
+  assert.equal(select('cloud','input_tokens','year').value,1)
+  assert.equal(q.allToday.value,all.value)
+  assert.equal(barLabel(q.allToday),'32.3M+')
+  receive({...reply,selection:1,today:null});receive({...reply,revision:4,today:null})
+  assert.equal(q.allToday.value,all.value)
+  context.cachedReport=null;select('cloud');assert.equal(barLabel(q.allToday),'16.9M+')
+  local.recentDays[0].messageCount=0;q.days=JSON.stringify(local);select('local');assert.equal(barLabel(q.allToday),'0+')
+  q.days='';select('combined');assert.equal(barLabel(q.allToday),'')
+  context.cachedReport=cloud;select('combined');assert.equal(barLabel(q.allToday),'15.3M+')
+  q.usageDay='2027-01-01'
+  vm.runInContext(src.match(/\n  onUsageDayChanged: (\{[\s\S]*?\n  \})/)[1],q)
+  receive(reply);assert.equal(barLabel(q.allToday),'')
 })
 
 test('Agents title, activity and actions stay above history without the debug breakdown', () => {
